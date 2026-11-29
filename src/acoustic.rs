@@ -1,8 +1,12 @@
+#[cfg(feature = "wasm")]
 use js_sys::{Array, Float32Array};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::vinyl_vfx::{VinylVfxContext, VinylVfxProcessor, VINYL_VFX_MAX_SCENE};
+use crate::vinyl_vfx::{
+    VinylVfxContext, VinylVfxPolarMemory, VinylVfxProcessor, VINYL_VFX_MAX_SCENE,
+};
+#[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
 
 use crate::{
@@ -11,7 +15,7 @@ use crate::{
         MotorMode, NormalizedDeckControl, PhysicalDeckConfig,
     },
     mixer::{sharp_crossfader_gains, DEFAULT_SHARP_CROSSFADER_WIDTH},
-    resampler::adaptive_sample,
+    resampler::{adaptive_sample, adaptive_sample_with_derivatives},
     scratch_gate::{ScratchGate, ScratchPreset},
 };
 
@@ -284,6 +288,9 @@ impl RiaaSpeedTilt {
     /// speed starts converged, so steady playback is transparent immediately.
     fn follow_rate(&mut self, abs_rate: f64, alpha: f64) {
         let target = finite_or_zero(abs_rate).abs();
+        if self.control_rate == target {
+            return;
+        }
         if self.control_rate.is_nan() {
             self.control_rate = target;
         } else {
@@ -1008,7 +1015,7 @@ struct RevolutionCapture {
     overflow: bool,
 }
 
-#[wasm_bindgen]
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct ScratchAcousticDsp {
     config: AcousticConfig,
     output_sample_rate: f64,
@@ -1136,36 +1143,22 @@ pub struct ScratchAcousticDsp {
     rendered_frame_counter: u64,
 }
 
-#[wasm_bindgen]
 impl ScratchAcousticDsp {
-    #[wasm_bindgen(constructor)]
-    pub fn new(output_sample_rate: f64, config: JsValue) -> Result<ScratchAcousticDsp, JsValue> {
+    fn validate_config(output_sample_rate: f64, config: AcousticConfig) -> Result<(), &'static str> {
         if !output_sample_rate.is_finite() || output_sample_rate <= 0.0 {
-            return Err(JsValue::from_str("outputSampleRate must be positive"));
+            return Err("outputSampleRate must be positive");
         }
-        let config = if config.is_null() || config.is_undefined() {
-            AcousticConfig::default()
-        } else {
-            serde_wasm_bindgen::from_value(config)
-                .map_err(|error| JsValue::from_str(&error.to_string()))?
-        };
         if !config.max_rate.is_finite() || config.max_rate <= 0.0 {
-            return Err(JsValue::from_str("maxRate must be positive"));
+            return Err("maxRate must be positive");
         }
         if !valid_unit_interval(config.high_frequency_acceleration_limit) {
-            return Err(JsValue::from_str(
-                "highFrequencyAccelerationLimit must be between 0 and 1",
-            ));
+            return Err("highFrequencyAccelerationLimit must be between 0 and 1");
         }
         if !valid_unit_interval(config.stylus_tracing_limit) {
-            return Err(JsValue::from_str(
-                "stylusTracingLimit must be between 0 and 1",
-            ));
+            return Err("stylusTracingLimit must be between 0 and 1");
         }
         if !valid_texture_scale(config.texture_scale) {
-            return Err(JsValue::from_str(
-                "textureScale must be between 0 and 4",
-            ));
+            return Err("textureScale must be between 0 and 4");
         }
         for gain in [
             config.contact_gain,
@@ -1175,21 +1168,19 @@ impl ScratchAcousticDsp {
             config.source_texture_gain,
         ] {
             if !valid_texture_scale(gain) {
-                return Err(JsValue::from_str("surface gains must be between 0 and 4"));
+                return Err("surface gains must be between 0 and 4");
             }
         }
         if !valid_riaa_voicing_rate(config.riaa_voicing_rate) {
-            return Err(JsValue::from_str("riaaVoicing must be positive"));
+            return Err("riaaVoicing must be positive");
         }
         if !valid_unit_interval(config.vinyl_voicing) {
-            return Err(JsValue::from_str(
-                "vinylVoicing must be between 0 and 1",
-            ));
+            return Err("vinylVoicing must be between 0 and 1");
         }
         if config.vinyl_voicing_curve as usize >= VINYL_VOICING_CURVES.len() {
-            return Err(JsValue::from_str("vinylVoicingCurve is out of range"));
+            return Err("vinylVoicingCurve is out of range");
         }
-        Ok(Self::new_internal(output_sample_rate, config))
+        Ok(())
     }
 
     fn new_internal(output_sample_rate: f64, config: AcousticConfig) -> Self {
@@ -1261,9 +1252,9 @@ impl ScratchAcousticDsp {
             last_effective_rate: 0.0,
             noise_seed: DEFAULT_REPLAY_NOISE_SEED,
             last_noise: 0.0,
-            last_output_samples: Vec::new(),
-            last_emitted_samples: Vec::new(),
-            seam_repair_from: Vec::new(),
+            last_output_samples: Vec::with_capacity(2),
+            last_emitted_samples: Vec::with_capacity(2),
+            seam_repair_from: Vec::with_capacity(2),
             seam_repair_remaining: 0,
             window_miss_frames: 0,
             window_programme_gain: 1.0,
@@ -1271,9 +1262,9 @@ impl ScratchAcousticDsp {
             motion_interval_frames: 0,
             previous_target_rate: 0.0,
             frames_since_window_request: output_sample_rate as usize,
-            output: Vec::new(),
+            output: Vec::with_capacity(512 * 2),
             scratch_gate: ScratchGate::default(),
-            scratch_gate_trace: Vec::new(),
+            scratch_gate_trace: Vec::with_capacity(512),
             manual_fader_gain: 1.0,
             momentary_crossfader_gain: 1.0,
             momentary_crossfader_mix: 0.0,
@@ -1299,15 +1290,14 @@ impl ScratchAcousticDsp {
     /// Prepares stable Rust-owned channel storage for a direct AudioWorklet
     /// copy. This removes the wasm-bindgen Array traversal from the realtime
     /// window replacement path while retaining Rust ownership of source PCM.
-    #[wasm_bindgen(js_name = prepareWindow)]
-    pub fn prepare_window(&mut self, channel_count: u32, length: u32) -> Result<(), JsValue> {
+    pub fn prepare_window(&mut self, channel_count: u32, length: u32) -> Result<(), &'static str> {
         let channel_count = channel_count as usize;
         let length = length as usize;
         if !(1..=2).contains(&channel_count) {
-            return Err(JsValue::from_str("window channelCount must be 1 or 2"));
+            return Err("window channelCount must be 1 or 2");
         }
         if length == 0 {
-            return Err(JsValue::from_str("window length must be positive"));
+            return Err("window length must be positive");
         }
 
         // Window swaps are realtime control work. Reuse the active channel
@@ -1321,7 +1311,6 @@ impl ScratchAcousticDsp {
         Ok(())
     }
 
-    #[wasm_bindgen(js_name = windowChannelPtr)]
     pub fn window_channel_ptr(&mut self, channel_index: u32) -> *mut f32 {
         Arc::make_mut(&mut self.channels)
             .get_mut(channel_index as usize)
@@ -1330,16 +1319,15 @@ impl ScratchAcousticDsp {
 
     /// Publishes a fully copied prepared window. No allocation occurs on the
     /// successful path.
-    #[wasm_bindgen(js_name = commitWindow)]
     pub fn commit_window(
         &mut self,
         source_sample_rate: f64,
         window_start: u32,
         total_frames: u32,
         reset_position: Option<f64>,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         if !source_sample_rate.is_finite() || source_sample_rate <= 0.0 {
-            return Err(JsValue::from_str("sourceSampleRate must be positive"));
+            return Err("sourceSampleRate must be positive");
         }
         let Some(length) = self
             .channels
@@ -1347,12 +1335,10 @@ impl ScratchAcousticDsp {
             .map(Vec::len)
             .filter(|length| *length > 0)
         else {
-            return Err(JsValue::from_str("window has not been prepared"));
+            return Err("window has not been prepared");
         };
         if self.channels.iter().any(|channel| channel.len() != length) {
-            return Err(JsValue::from_str(
-                "prepared window channels must have equal lengths",
-            ));
+            return Err("prepared window channels must have equal lengths");
         }
 
         self.source_sample_rate = source_sample_rate;
@@ -1395,7 +1381,6 @@ impl ScratchAcousticDsp {
         self.voicing_mix = self.config.vinyl_voicing;
     }
 
-    #[wasm_bindgen(js_name = clearWindow)]
     pub fn clear_window(&mut self) {
         self.channels = Arc::new(Vec::new());
         self.total_frames = 0;
@@ -1416,7 +1401,6 @@ impl ScratchAcousticDsp {
         self.ended = false;
     }
 
-    #[wasm_bindgen(js_name = start)]
     pub fn start(&mut self) {
         self.active = true;
         self.grip = 0.0;
@@ -1448,7 +1432,6 @@ impl ScratchAcousticDsp {
         self.ended = false;
     }
 
-    #[wasm_bindgen(js_name = stop)]
     pub fn stop(&mut self) {
         self.active = false;
         self.hand_contact = false;
@@ -1460,7 +1443,6 @@ impl ScratchAcousticDsp {
         self.last_effective_rate = 0.0;
     }
 
-    #[wasm_bindgen(js_name = setEffects)]
     pub fn set_effects(&mut self, acoustic_enabled: bool, surface_enabled: bool) {
         self.config.acoustic_enabled = acoustic_enabled;
         self.config.surface_enabled = surface_enabled;
@@ -1473,35 +1455,29 @@ impl ScratchAcousticDsp {
         }
     }
 
-    #[wasm_bindgen(js_name = setManualFaderGain)]
-    pub fn set_manual_fader_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_manual_fader_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(gain) {
-            return Err(JsValue::from_str("manualFaderGain must be between 0 and 1"));
+            return Err("manualFaderGain must be between 0 and 1");
         }
         self.manual_fader_gain = gain;
         Ok(())
     }
 
-    #[wasm_bindgen(js_name = setManualCrossfader)]
-    pub fn set_manual_crossfader(&mut self, position: f64) -> Result<(), JsValue> {
+    pub fn set_manual_crossfader(&mut self, position: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(position) {
-            return Err(JsValue::from_str(
-                "manualCrossfader must be between 0 and 1",
-            ));
+            return Err("manualCrossfader must be between 0 and 1");
         }
         self.manual_fader_gain =
             f64::from(sharp_crossfader_gains(position as f32, DEFAULT_SHARP_CROSSFADER_WIDTH).0);
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = manualFaderGain)]
     pub fn manual_fader_gain(&self) -> f64 {
         self.manual_fader_gain
     }
 
     /// Overrides the selected technique while the host control is active.
     /// The release returns control to the technique through a de-click ramp.
-    #[wasm_bindgen(js_name = setMomentaryCrossfaderOverride)]
     pub fn set_momentary_crossfader_override(&mut self, active: bool, open: bool) {
         self.set_crossfader_touch_override(active, f64::from(open));
     }
@@ -1516,22 +1492,18 @@ impl ScratchAcousticDsp {
     }
 
     /// Reports the final audible fader gain after all technique and host input.
-    #[wasm_bindgen(getter, js_name = audibleCrossfaderGain)]
     pub fn audible_crossfader_gain(&self) -> f64 {
         self.audible_crossfader_gain
     }
 
     /// Final post-mix gain used by the host for packet and mixer level. A
     /// linear ramp starts from the gain active at the next rendered frame.
-    #[wasm_bindgen(js_name = setOutputGain)]
-    pub fn set_output_gain(&mut self, gain: f64, ramp_ms: f64) -> Result<(), JsValue> {
+    pub fn set_output_gain(&mut self, gain: f64, ramp_ms: f64) -> Result<(), &'static str> {
         if !gain.is_finite() || !(0.0..=MAX_FINAL_OUTPUT_GAIN).contains(&gain) {
-            return Err(JsValue::from_str("outputGain must be between 0 and 4"));
+            return Err("outputGain must be between 0 and 4");
         }
         if !ramp_ms.is_finite() || !(0.0..=MAX_FINAL_OUTPUT_GAIN_RAMP_MS).contains(&ramp_ms) {
-            return Err(JsValue::from_str(
-                "outputGain rampMs must be between 0 and 60000",
-            ));
+            return Err("outputGain rampMs must be between 0 and 60000");
         }
         if ramp_ms == 0.0 || gain == self.output_gain_current {
             self.output_gain_current = gain;
@@ -1545,9 +1517,7 @@ impl ScratchAcousticDsp {
             .round()
             .max(1.0);
         if !ramp_frames.is_finite() || ramp_frames > usize::MAX as f64 {
-            return Err(JsValue::from_str(
-                "outputGain ramp exceeds the supported frame count",
-            ));
+            return Err("outputGain ramp exceeds the supported frame count");
         }
         self.output_gain_target = gain;
         self.output_gain_remaining_frames = ramp_frames as usize;
@@ -1556,7 +1526,6 @@ impl ScratchAcousticDsp {
         Ok(())
     }
 
-    #[wasm_bindgen(js_name = captureReplayState)]
     pub fn capture_replay_state(&mut self) {
         if let Some(snapshot) = self.replay_snapshot.as_mut() {
             snapshot.config = self.config;
@@ -1718,7 +1687,6 @@ impl ScratchAcousticDsp {
         }));
     }
 
-    #[wasm_bindgen(js_name = restoreReplayState)]
     pub fn restore_replay_state(&mut self) -> bool {
         let Some(snapshot) = self.replay_snapshot.as_mut() else {
             return false;
@@ -1812,14 +1780,13 @@ impl ScratchAcousticDsp {
     /// The caller must capture the live state first and restore it after the
     /// replay transaction. Static PCM, surface assets and selected controls
     /// remain in place.
-    #[wasm_bindgen(js_name = beginDeterministicReplay)]
     pub fn begin_deterministic_replay(
         &mut self,
         position: f64,
         rotation_turns: f64,
         replay_seed: u32,
-    ) -> Result<(), JsValue> {
-        self.begin_deterministic_replay_from(position, rotation_turns, replay_seed, 0.0)
+    ) -> Result<(), &'static str> {
+        self.begin_replay(position, rotation_turns, replay_seed, 0.0)
     }
 
     /// `beginDeterministicReplay`, with the platter already turning.
@@ -1830,16 +1797,14 @@ impl ScratchAcousticDsp {
     /// first events set. `rate` is the platter's rate at punch-in, in units
     /// of the native speed, and the platter is reset *to* it rather than
     /// toward it.
-    #[wasm_bindgen(js_name = beginDeterministicReplayFrom)]
     pub fn begin_deterministic_replay_from(
         &mut self,
         position: f64,
         rotation_turns: f64,
         replay_seed: u32,
         rate: f64,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         self.begin_replay(position, rotation_turns, replay_seed, rate)
-            .map_err(JsValue::from_str)
     }
 }
 
@@ -2088,48 +2053,40 @@ impl ScratchAcousticDsp {
     }
 }
 
-#[wasm_bindgen]
 impl ScratchAcousticDsp {
     /// Arms a one-revolution capture from the ring starting at
     /// `start_position` (source frames; negative means from wherever the
     /// platter is), holding at most `max_frames`, reseeding the take with
     /// `replay_seed` on the frame it begins. See `RevolutionCapture`.
-    #[wasm_bindgen(js_name = armRevolutionCapture)]
     pub fn arm_revolution_capture(
         &mut self,
         start_position: f64,
         max_frames: u32,
         replay_seed: u32,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         self.arm_revolution(start_position, max_frames, replay_seed)
-            .map_err(JsValue::from_str)
     }
 
-    #[wasm_bindgen(js_name = cancelRevolutionCapture)]
     pub fn cancel_revolution_capture(&mut self) {
         self.revolution_capture = None;
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureArmed)]
     pub fn revolution_capture_armed(&self) -> bool {
         self.revolution_capture.is_some()
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureBegan)]
     pub fn revolution_capture_began(&self) -> bool {
         self.revolution_capture
             .as_ref()
             .is_some_and(|capture| capture.begin_turns.is_some())
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureDone)]
     pub fn revolution_capture_done(&self) -> bool {
         self.revolution_capture
             .as_ref()
             .is_some_and(|capture| capture.done)
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureOverflowed)]
     pub fn revolution_capture_overflowed(&self) -> bool {
         self.revolution_capture
             .as_ref()
@@ -2137,7 +2094,6 @@ impl ScratchAcousticDsp {
     }
 
     /// This engine's rendered-frame counter at the frame the capture began.
-    #[wasm_bindgen(getter, js_name = revolutionCaptureStartFrame)]
     pub fn revolution_capture_start_frame(&self) -> f64 {
         self.revolution_capture
             .as_ref()
@@ -2146,35 +2102,30 @@ impl ScratchAcousticDsp {
 
     /// This engine's rendered-frame counter at the frame the capture closed
     /// on (exclusive); zero until it has.
-    #[wasm_bindgen(getter, js_name = revolutionCaptureEndFrame)]
     pub fn revolution_capture_end_frame(&self) -> f64 {
         self.revolution_capture
             .as_ref()
             .map_or(0.0, |capture| capture.end_frame as f64)
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureStartPosition)]
     pub fn revolution_capture_start_position(&self) -> f64 {
         self.revolution_capture
             .as_ref()
             .map_or(0.0, |capture| capture.start_position)
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureStartRotationTurns)]
     pub fn revolution_capture_start_rotation_turns(&self) -> f64 {
         self.revolution_capture
             .as_ref()
             .map_or(0.0, |capture| capture.start_rotation_turns)
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureChannels)]
     pub fn revolution_capture_channels(&self) -> u32 {
         self.revolution_capture
             .as_ref()
             .map_or(0, |capture| capture.channels as u32)
     }
 
-    #[wasm_bindgen(getter, js_name = revolutionCaptureFrames)]
     pub fn revolution_capture_frames(&self) -> u32 {
         self.revolution_capture
             .as_ref()
@@ -2182,7 +2133,6 @@ impl ScratchAcousticDsp {
     }
 
     /// The captured revolution, interleaved, and the capture is over.
-    #[wasm_bindgen(js_name = takeRevolutionCapture)]
     pub fn take_revolution_capture(&mut self) -> Vec<f32> {
         self.revolution_capture
             .take()
@@ -2191,112 +2141,89 @@ impl ScratchAcousticDsp {
 
     /// Output frames rendered so far, the clock `revolutionCaptureStartFrame`
     /// is on.
-    #[wasm_bindgen(getter, js_name = renderedFrames)]
     pub fn rendered_frames(&self) -> f64 {
         self.rendered_frame_counter as f64
     }
 
-    #[wasm_bindgen(js_name = setHighFrequencyAccelerationLimit)]
-    pub fn set_high_frequency_acceleration_limit(&mut self, strength: f64) -> Result<(), JsValue> {
+    pub fn set_high_frequency_acceleration_limit(&mut self, strength: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(strength) {
-            return Err(JsValue::from_str(
-                "highFrequencyAccelerationLimit must be between 0 and 1",
-            ));
+            return Err("highFrequencyAccelerationLimit must be between 0 and 1");
         }
         self.config.high_frequency_acceleration_limit = strength;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = highFrequencyAccelerationLimit)]
     pub fn high_frequency_acceleration_limit(&self) -> f64 {
         self.config.high_frequency_acceleration_limit
     }
 
-    #[wasm_bindgen(js_name = setStylusTracingLimit)]
-    pub fn set_stylus_tracing_limit(&mut self, strength: f64) -> Result<(), JsValue> {
+    pub fn set_stylus_tracing_limit(&mut self, strength: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(strength) {
-            return Err(JsValue::from_str(
-                "stylusTracingLimit must be between 0 and 1",
-            ));
+            return Err("stylusTracingLimit must be between 0 and 1");
         }
         self.config.stylus_tracing_limit = strength;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = stylusTracingLimit)]
     pub fn stylus_tracing_limit(&self) -> f64 {
         self.config.stylus_tracing_limit
     }
 
-    #[wasm_bindgen(js_name = setTextureScale)]
-    pub fn set_texture_scale(&mut self, scale: f64) -> Result<(), JsValue> {
+    pub fn set_texture_scale(&mut self, scale: f64) -> Result<(), &'static str> {
         if !valid_texture_scale(scale) {
-            return Err(JsValue::from_str(
-                "textureScale must be between 0 and 4",
-            ));
+            return Err("textureScale must be between 0 and 4");
         }
         self.config.texture_scale = scale;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = textureScale)]
     pub fn texture_scale(&self) -> f64 {
         self.config.texture_scale
     }
 
     /// Per-component levels on the surface bed and source texture, each `0`
     /// to `4`, `1` the historical level. A default changes no sample.
-    #[wasm_bindgen(js_name = setContactGain)]
-    pub fn set_contact_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_contact_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         self.config.contact_gain = valid_surface_gain(gain)?;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = contactGain)]
     pub fn contact_gain(&self) -> f64 {
         self.config.contact_gain
     }
 
-    #[wasm_bindgen(js_name = setDustGain)]
-    pub fn set_dust_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_dust_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         self.config.dust_gain = valid_surface_gain(gain)?;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = dustGain)]
     pub fn dust_gain(&self) -> f64 {
         self.config.dust_gain
     }
 
-    #[wasm_bindgen(js_name = setImpulseGain)]
-    pub fn set_impulse_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_impulse_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         self.config.impulse_gain = valid_surface_gain(gain)?;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = impulseGain)]
     pub fn impulse_gain(&self) -> f64 {
         self.config.impulse_gain
     }
 
-    #[wasm_bindgen(js_name = setWearGain)]
-    pub fn set_wear_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_wear_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         self.config.wear_gain = valid_surface_gain(gain)?;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = wearGain)]
     pub fn wear_gain(&self) -> f64 {
         self.config.wear_gain
     }
 
-    #[wasm_bindgen(js_name = setSourceTextureGain)]
-    pub fn set_source_texture_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+    pub fn set_source_texture_gain(&mut self, gain: f64) -> Result<(), &'static str> {
         self.config.source_texture_gain = valid_surface_gain(gain)?;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = sourceTextureGain)]
     pub fn source_texture_gain(&self) -> f64 {
         self.config.source_texture_gain
     }
@@ -2305,12 +2232,10 @@ impl ScratchAcousticDsp {
     /// the tilt is exactly unity, so toggling it only changes off-speed
     /// content — which makes it a clean A/B for how much of scratch's edge
     /// is the pre-emphasis mismatch rather than the groove itself.
-    #[wasm_bindgen(js_name = setRiaaSpeedTilt)]
     pub fn set_riaa_speed_tilt(&mut self, enabled: bool) {
         self.config.riaa_speed_tilt = enabled;
     }
 
-    #[wasm_bindgen(getter, js_name = riaaSpeedTilt)]
     pub fn riaa_speed_tilt(&self) -> bool {
         self.config.riaa_speed_tilt
     }
@@ -2319,34 +2244,28 @@ impl ScratchAcousticDsp {
     /// the standard curve and is bit-exact transparent; values above it trade
     /// top end for body. The rate is clamped to the same `[0.1, 4.0]` window
     /// as the speed tilt.
-    #[wasm_bindgen(js_name = setRiaaVoicing)]
-    pub fn set_riaa_voicing(&mut self, rate: f64) -> Result<(), JsValue> {
+    pub fn set_riaa_voicing(&mut self, rate: f64) -> Result<(), &'static str> {
         if !valid_riaa_voicing_rate(rate) {
-            return Err(JsValue::from_str("riaaVoicing must be positive"));
+            return Err("riaaVoicing must be positive");
         }
         self.config.riaa_voicing_rate = rate;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = riaaVoicing)]
     pub fn riaa_voicing(&self) -> f64 {
         self.config.riaa_voicing_rate
     }
 
     /// Optional vinyl voicing amount in `[0, 1]`, live. `0` is bypassed
     /// bit-exactly and the blend eases, so toggling it does not click.
-    #[wasm_bindgen(js_name = setVinylVoicing)]
-    pub fn set_vinyl_voicing(&mut self, amount: f64) -> Result<(), JsValue> {
+    pub fn set_vinyl_voicing(&mut self, amount: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(amount) {
-            return Err(JsValue::from_str(
-                "vinylVoicing must be between 0 and 1",
-            ));
+            return Err("vinylVoicing must be between 0 and 1");
         }
         self.config.vinyl_voicing = amount;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = vinylVoicing)]
     pub fn vinyl_voicing(&self) -> f64 {
         self.config.vinyl_voicing
     }
@@ -2354,95 +2273,82 @@ impl ScratchAcousticDsp {
     /// Selects one of the voicing shapes live: `0` coil load, `1` tip mass,
     /// `2` curve drift. The running filter keeps its delay, so switching does
     /// not click.
-    #[wasm_bindgen(js_name = setVinylVoicingCurve)]
-    pub fn set_vinyl_voicing_curve(&mut self, curve: u32) -> Result<(), JsValue> {
+    pub fn set_vinyl_voicing_curve(&mut self, curve: u32) -> Result<(), &'static str> {
         if curve as usize >= VINYL_VOICING_CURVES.len() {
-            return Err(JsValue::from_str("vinylVoicingCurve is out of range"));
+            return Err("vinylVoicingCurve is out of range");
         }
         self.config.vinyl_voicing_curve = curve;
         Ok(())
     }
 
-    #[wasm_bindgen(getter, js_name = vinylVoicingCurve)]
     pub fn vinyl_voicing_curve(&self) -> u32 {
         self.config.vinyl_voicing_curve
     }
 
-    #[wasm_bindgen(js_name = setSoftClip)]
     pub fn set_soft_clip(&mut self, enabled: bool) {
         self.config.soft_clip = enabled;
     }
 
-    #[wasm_bindgen(getter, js_name = softClip)]
     pub fn soft_clip(&self) -> bool {
         self.config.soft_clip
     }
 
-    #[wasm_bindgen(js_name = setScratchPreset)]
-    pub fn set_scratch_preset(&mut self, name: &str) -> Result<(), JsValue> {
+    pub fn set_scratch_preset(&mut self, name: &str) -> Result<(), &'static str> {
         let preset = name
             .parse::<ScratchPreset>()
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            .map_err(|_| "unknown scratch preset")?;
         self.scratch_gate.set_preset(preset);
         Ok(())
     }
 
-    #[wasm_bindgen(js_name = setScratchClicks)]
+    pub fn set_scratch_preset_enum(&mut self, preset: ScratchPreset) {
+        self.scratch_gate.set_preset(preset);
+    }
+
     pub fn set_scratch_clicks(&mut self, clicks: u8) {
         self.scratch_gate.set_clicks(clicks);
     }
 
-    #[wasm_bindgen(js_name = setScratchGateAlgorithmVersion)]
     pub fn set_scratch_gate_algorithm_version(&mut self, version: u32) {
         self.scratch_gate.set_algorithm_version(version);
     }
 
-    #[wasm_bindgen(getter, js_name = scratchPreset)]
     pub fn scratch_preset(&self) -> String {
         self.scratch_gate.preset().as_str().to_owned()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchClicks)]
     pub fn scratch_clicks(&self) -> u8 {
         self.scratch_gate.clicks()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchGateAlgorithmVersion)]
     pub fn scratch_gate_algorithm_version(&self) -> u32 {
         self.scratch_gate.algorithm_version()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchGate)]
     pub fn scratch_gate(&self) -> f64 {
         self.scratch_gate.gate()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchGateTarget)]
     pub fn scratch_gate_target(&self) -> f64 {
         self.scratch_gate.target()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchDirection)]
     pub fn scratch_direction(&self) -> i32 {
         i32::from(self.scratch_gate.direction())
     }
 
-    #[wasm_bindgen(getter, js_name = scratchMoving)]
     pub fn scratch_moving(&self) -> bool {
         self.scratch_gate.moving()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchGatePhase)]
     pub fn scratch_gate_phase(&self) -> f64 {
         self.scratch_gate.phase()
     }
 
-    #[wasm_bindgen(getter, js_name = scratchStrokeProgress)]
     pub fn scratch_stroke_progress(&self) -> f64 {
         self.scratch_gate.stroke_progress()
     }
 
-    #[wasm_bindgen(js_name = setNeedleLifted)]
     pub fn set_needle_lifted(&mut self, lifted: bool) {
         self.needle_lifted = lifted;
     }
@@ -2450,7 +2356,6 @@ impl ScratchAcousticDsp {
     /// How firmly the hand owns the record's position: the seconds the
     /// servo takes to close a position error, and the most it may correct
     /// by in rad/s. Non-finite or non-positive values leave that half alone.
-    #[wasm_bindgen(js_name = setHandServo)]
     pub fn set_hand_servo(&mut self, stabilization_seconds: f64, max_correction_rad_s: f64) {
         let mut deck_config = self.deck_state.config();
         if stabilization_seconds.is_finite() && stabilization_seconds > 0.0 {
@@ -2470,12 +2375,14 @@ impl ScratchAcousticDsp {
         }
     }
 
-    #[wasm_bindgen(js_name = setNativeRpm)]
-    pub fn set_native_rpm(&mut self, native_rpm: f64) -> Result<(), JsValue> {
+    pub fn set_native_rpm(&mut self, native_rpm: f64) -> Result<(), &'static str> {
         if !native_rpm.is_finite() || native_rpm <= 0.0 {
-            return Err(JsValue::from_str("nativeRpm must be positive"));
+            return Err("nativeRpm must be positive");
         }
         let native_rpm = native_rpm.clamp(16.0, 90.0);
+        if (native_rpm - self.native_rpm).abs() <= f64::EPSILON {
+            return Ok(());
+        }
         let telemetry = self.deck_state.telemetry();
         let mut deck_config = self.deck_state.config();
         deck_config.nominal_rpm = native_rpm;
@@ -2483,7 +2390,7 @@ impl ScratchAcousticDsp {
             0.12 * deck_config.nominal_angular_velocity_rad_s();
         self.deck_state
             .reconfigure(deck_config)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            .map_err(|_| "invalid deck configuration for nativeRpm")?;
         self.deck_state
             .reset(
                 telemetry.platter_rate,
@@ -2491,7 +2398,7 @@ impl ScratchAcousticDsp {
                 telemetry.platter_angle_turns,
                 telemetry.record_angle_turns,
             )
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            .map_err(|_| "deck reset failed for nativeRpm")?;
         self.native_rpm = native_rpm;
         Ok(())
     }
@@ -2502,10 +2409,9 @@ impl ScratchAcousticDsp {
     /// Zero is the tightest coupling the deck has — the record turns with the
     /// platter — and one is the loosest mat, which lets the record slide on
     /// after the hand leaves it.
-    #[wasm_bindgen(js_name = setSlipmatResponse)]
-    pub fn set_slipmat_response(&mut self, slip: f64) -> Result<(), JsValue> {
+    pub fn set_slipmat_response(&mut self, slip: f64) -> Result<(), &'static str> {
         if !valid_unit_interval(slip) {
-            return Err(JsValue::from_str("slipmatResponse must be between 0 and 1"));
+            return Err("slipmatResponse must be between 0 and 1");
         }
         let reference = production_deck_config(self.output_sample_rate, self.native_rpm);
         let scale = TIGHT_SLIPMAT_COUPLING_SCALE
@@ -2519,7 +2425,7 @@ impl ScratchAcousticDsp {
         // contact modes on every slider tick, wobbling live playback.
         self.deck_state
             .reconfigure(deck_config)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            .map_err(|_| "invalid deck configuration for slipmatResponse")?;
         Ok(())
     }
 
@@ -2529,10 +2435,9 @@ impl ScratchAcousticDsp {
     /// This is the only brake on a platter thrown by hand with the motor
     /// off, so it is the knob that decides how long a free spin coasts —
     /// from forever at zero to a fast die-off at the top of the range.
-    #[wasm_bindgen(js_name = setBearingFriction)]
-    pub fn set_bearing_friction(&mut self, scale: f64) -> Result<(), JsValue> {
+    pub fn set_bearing_friction(&mut self, scale: f64) -> Result<(), &'static str> {
         if !scale.is_finite() || scale < 0.0 {
-            return Err(JsValue::from_str("bearingFriction must be zero or more"));
+            return Err("bearingFriction must be zero or more");
         }
         let scale = scale.min(16.0);
         let reference = production_deck_config(self.output_sample_rate, self.native_rpm);
@@ -2545,7 +2450,7 @@ impl ScratchAcousticDsp {
         // the motor integrator and contact modes mid-flight.
         self.deck_state
             .reconfigure(deck_config)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            .map_err(|_| "invalid deck configuration for bearingFriction")?;
         Ok(())
     }
 
@@ -2553,10 +2458,9 @@ impl ScratchAcousticDsp {
     /// platter coasts. Zero is a plain bearing; 0.02 is a solar sail's
     /// patience; anything near two doubles the spin faster than a hand
     /// could. Clamped there because beyond it the platter is a turbine.
-    #[wasm_bindgen(js_name = setFreeSpinDrive)]
-    pub fn set_free_spin_drive(&mut self, per_second: f64) -> Result<(), JsValue> {
+    pub fn set_free_spin_drive(&mut self, per_second: f64) -> Result<(), &'static str> {
         if !per_second.is_finite() || per_second < 0.0 {
-            return Err(JsValue::from_str("freeSpinDrive must be zero or more"));
+            return Err("freeSpinDrive must be zero or more");
         }
         self.free_spin_drive_per_second = per_second.min(2.0);
         Ok(())
@@ -2564,17 +2468,16 @@ impl ScratchAcousticDsp {
 
     /// Press defects: the spindle hole's eccentricity and the disc's warp,
     /// both in millimetres, both once-per-revolution and angle-indexed.
-    #[wasm_bindgen(js_name = setPressDefects)]
     pub fn set_press_defects(
         &mut self,
         eccentricity_mm: f64,
         warp_mm: f64,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         if !eccentricity_mm.is_finite() || eccentricity_mm < 0.0 {
-            return Err(JsValue::from_str("eccentricity must be zero or more"));
+            return Err("eccentricity must be zero or more");
         }
         if !warp_mm.is_finite() || warp_mm < 0.0 {
-            return Err(JsValue::from_str("warp must be zero or more"));
+            return Err("warp must be zero or more");
         }
         self.eccentricity_mm = eccentricity_mm.min(3.0);
         self.warp_mm = warp_mm.min(4.0);
@@ -2583,17 +2486,16 @@ impl ScratchAcousticDsp {
 
     /// A second stylus riding the same groove `degrees` behind the first,
     /// mixed at `level`. Zero level lifts it off.
-    #[wasm_bindgen(js_name = setStylusTap)]
     pub fn set_stylus_tap(
         &mut self,
         degrees: f64,
         level: f64,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         if !degrees.is_finite() || !(0.0..=359.0).contains(&degrees) {
-            return Err(JsValue::from_str("tap degrees must be 0..=359"));
+            return Err("tap degrees must be 0..=359");
         }
         if !level.is_finite() || !(0.0..=1.0).contains(&level) {
-            return Err(JsValue::from_str("tap level must be 0..=1"));
+            return Err("tap level must be 0..=1");
         }
         self.stylus_tap_degrees = degrees;
         self.stylus_tap_level = level;
@@ -2603,33 +2505,37 @@ impl ScratchAcousticDsp {
     /// The angle gate: `sectors` openings per revolution, cut to `depth`.
     /// Zero sectors is off. Geometry, not tempo-sync: it stays locked under
     /// scratching and free-spin decay because it is read off the platter.
-    #[wasm_bindgen(js_name = setAngleGate)]
     pub fn set_angle_gate(
         &mut self,
         sectors: u32,
         depth: f64,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), &'static str> {
         if sectors > 32 {
-            return Err(JsValue::from_str("gate sectors must be 0..=32"));
+            return Err("gate sectors must be 0..=32");
         }
         if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
-            return Err(JsValue::from_str("gate depth must be 0..=1"));
+            return Err("gate depth must be 0..=1");
         }
         self.angle_gate_sectors = sectors;
         self.angle_gate_depth = depth;
         Ok(())
     }
 
+    /// Installs pre-allocated polar memory off the audio thread so enabling a
+    /// polar VFX scene inside a real-time callback performs zero heap allocation.
+    pub fn install_vinyl_vfx_polar(&mut self, memory: Box<VinylVfxPolarMemory>) {
+        self.vinyl_vfx.install_polar_memory(memory);
+    }
+
     /// The live vinyl Vfx scene: the shared geometry-driven processor the
     /// offline REMIX render and the iOS deck already play. Scene zero is
     /// off; amount rides 0..=1.
-    #[wasm_bindgen(js_name = setVinylVfx)]
-    pub fn set_vinyl_vfx(&mut self, scene: u32, amount: f64) -> Result<(), JsValue> {
+    pub fn set_vinyl_vfx(&mut self, scene: u32, amount: f64) -> Result<(), &'static str> {
         if scene > VINYL_VFX_MAX_SCENE {
-            return Err(JsValue::from_str("vinyl vfx scene is out of range"));
+            return Err("vinyl vfx scene is out of range");
         }
         if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
-            return Err(JsValue::from_str("vinyl vfx amount must be 0..=1"));
+            return Err("vinyl vfx amount must be 0..=1");
         }
         self.vinyl_vfx.set_scene(scene, amount);
         Ok(())
@@ -2639,17 +2545,20 @@ impl ScratchAcousticDsp {
     /// playback wraps every revolution inside that ring until the host
     /// passes a negative frame to clear it. Seeks and hand motion are phase
     /// changes inside the ring; they cannot escape it.
-    #[wasm_bindgen(js_name = setLockedGroove)]
-    pub fn set_locked_groove(&mut self, start_frame: f64) -> Result<(), JsValue> {
+    pub fn set_locked_groove(&mut self, start_frame: f64) -> Result<(), &'static str> {
         if start_frame.is_nan() {
-            return Err(JsValue::from_str("locked groove start must be a number"));
+            return Err("locked groove start must be a number");
         }
-        let previous_position = self.position;
-        self.locked_groove_start = if start_frame < 0.0 {
+        let next_start = if start_frame < 0.0 {
             -1.0
         } else {
             start_frame
         };
+        if next_start == self.locked_groove_start {
+            return Ok(());
+        }
+        let previous_position = self.position;
+        self.locked_groove_start = next_start;
         self.enforce_locked_groove();
         if (self.position - previous_position).abs() > f64::EPSILON {
             self.begin_output_seam_repair();
@@ -2657,15 +2566,26 @@ impl ScratchAcousticDsp {
         Ok(())
     }
 
+    /// Preallocates the groove-wear bucket vector off the audio thread so
+    /// enabling wear mid-playback does not allocate inside the render callback.
+    pub fn reserve_groove_wear_for_frames(&mut self, total_frames: usize) {
+        if total_frames == 0 {
+            return;
+        }
+        let wanted = total_frames / WEAR_BUCKET_FRAMES + 1;
+        if self.groove_wear.len() < wanted {
+            self.groove_wear.resize(wanted, 0.0);
+        }
+    }
+
     /// Groove wear: every pass of the stylus wears where it passed, adding
     /// crackle and dulling the highs in the bars that have been played
     /// most. `rate` scales both how fast wear accrues and how loudly it
     /// reads; zero is a mint pressing. At one, a region is fully worn after
     /// roughly fifty passes.
-    #[wasm_bindgen(js_name = setGrooveWear)]
-    pub fn set_groove_wear(&mut self, rate: f64) -> Result<(), JsValue> {
+    pub fn set_groove_wear(&mut self, rate: f64) -> Result<(), &'static str> {
         if !rate.is_finite() || rate < 0.0 {
-            return Err(JsValue::from_str("wear rate must be zero or more"));
+            return Err("wear rate must be zero or more");
         }
         self.groove_wear_rate = rate.min(8.0);
         if self.groove_wear_rate > 0.0 && self.groove_wear.is_empty() && self.total_frames > 0 {
@@ -2675,8 +2595,15 @@ impl ScratchAcousticDsp {
         Ok(())
     }
 
+    pub fn groove_wear_rate(&self) -> f64 {
+        self.groove_wear_rate
+    }
+
+    pub fn vinyl_vfx_scene(&self) -> u32 {
+        self.vinyl_vfx.scene()
+    }
+
     /// The wear map, for persistence: a record's biography rides with it.
-    #[wasm_bindgen(js_name = grooveWearMap)]
     pub fn groove_wear_map(&self) -> Vec<f32> {
         self.groove_wear.clone()
     }
@@ -2684,7 +2611,6 @@ impl ScratchAcousticDsp {
     /// Restores a persisted wear map. Length is reconciled to the loaded
     /// source; a map from another pressing simply wears the wrong places,
     /// which is the caller's mistake to avoid via the record hash.
-    #[wasm_bindgen(js_name = restoreGrooveWearMap)]
     pub fn restore_groove_wear_map(&mut self, map: &[f32]) {
         let len = if self.total_frames > 0 {
             self.total_frames / WEAR_BUCKET_FRAMES + 1
@@ -2699,12 +2625,10 @@ impl ScratchAcousticDsp {
     }
 
     /// The halo, for a take's world.
-    #[wasm_bindgen(js_name = haloWearMap)]
     pub fn halo_wear_map(&self) -> Vec<f32> {
         self.vinyl_vfx.halo_wear_map()
     }
 
-    #[wasm_bindgen(js_name = restoreHaloWearMap)]
     pub fn restore_halo_wear_map(&mut self, map: &[f32]) {
         self.vinyl_vfx.restore_halo_wear(map);
     }
@@ -2717,7 +2641,6 @@ impl ScratchAcousticDsp {
     /// punch-in with the take's seed: the noise generator and the flutter
     /// phase are re-seeded, and nothing else moves, because the platter is
     /// live and a hand may be on it. Noise is noise, so the join is silent.
-    #[wasm_bindgen(js_name = seedTakeCapture)]
     pub fn seed_take_capture(&mut self, replay_seed: u32) {
         self.noise_seed = if replay_seed == 0 {
             DEFAULT_REPLAY_NOISE_SEED
@@ -2734,26 +2657,9 @@ impl ScratchAcousticDsp {
     }
 
     /// Clears accumulated wear, by scope.
-    ///
-    /// Wear is the one thing here meant to outlive a pass, so it only goes
-    /// away when something says so — one of these scopes, or a new record
-    /// on the platter. The scopes are the three things that actually
-    /// accumulate, and nothing else in the engine does:
-    ///
-    /// - `groove` — the WEAR dial's map, one bucket per
-    ///   `WEAR_BUCKET_FRAMES` of source, so it wears where the stylus went.
-    /// - `halo` — WORN HALO's bins, indexed by phase within one revolution,
-    ///   so it wears where on the *turn* the stylus went. A different
-    ///   quantity from `groove`, and cleared separately.
-    /// - `polar` — the revolution memory ADJACENT GHOST, THREE NEEDLES and
-    ///   SPLIT WALLS read back from, and the filters riding on it.
-    /// - `all` — the three above.
-    #[wasm_bindgen(js_name = resetWear)]
-    pub fn reset_wear(&mut self, scope: &str) -> Result<(), JsValue> {
+    pub fn reset_wear(&mut self, scope: &str) -> Result<(), &'static str> {
         let Some(scope) = WearScope::parse(scope) else {
-            return Err(JsValue::from_str(
-                "wear scope must be groove, halo, polar or all",
-            ));
+            return Err("wear scope must be groove, halo, polar or all");
         };
         self.reset_wear_scope(scope);
         Ok(())
@@ -2765,7 +2671,6 @@ impl ScratchAcousticDsp {
     /// at telemetry rate, so the worklet reads these instead and the summary
     /// is kept for one-shot queries. Each walks its buffer and allocates
     /// nothing.
-    #[wasm_bindgen(getter, js_name = grooveWearLevel)]
     pub fn groove_wear_level(&self) -> f64 {
         if self.groove_wear.is_empty() {
             return 0.0;
@@ -2777,35 +2682,29 @@ impl ScratchAcousticDsp {
             / self.groove_wear.len() as f64
     }
 
-    #[wasm_bindgen(getter, js_name = grooveWearPeak)]
     pub fn groove_wear_peak(&self) -> f64 {
         self.groove_wear
             .iter()
             .fold(0.0_f64, |peak, value| peak.max(f64::from(*value)))
     }
 
-    #[wasm_bindgen(getter, js_name = grooveWearBuckets)]
     pub fn groove_wear_buckets(&self) -> u32 {
         self.groove_wear.len() as u32
     }
 
-    #[wasm_bindgen(getter, js_name = haloWearLevel)]
     pub fn halo_wear_level(&self) -> f64 {
         self.vinyl_vfx.wear_level()
     }
 
-    #[wasm_bindgen(getter, js_name = haloWearPeak)]
     pub fn halo_wear_peak(&self) -> f64 {
         self.vinyl_vfx.wear_peak()
     }
 
-    #[wasm_bindgen(getter, js_name = polarFill)]
     pub fn polar_fill(&self) -> f64 {
         self.vinyl_vfx.polar_fill_ratio()
     }
 
     /// Every accumulator's real allocation, in bytes.
-    #[wasm_bindgen(getter, js_name = wearBytes)]
     pub fn wear_bytes(&self) -> u32 {
         (self.vinyl_vfx.memory_bytes()
             + self.groove_wear.len() * std::mem::size_of::<f32>()) as u32
@@ -2816,7 +2715,6 @@ impl ScratchAcousticDsp {
     /// Levels are 0..=1 and bytes are the real allocation, so a deck can
     /// report what the revolution memory actually costs rather than quoting
     /// a constant that drifts when the bin counts change.
-    #[wasm_bindgen(js_name = wearSummary)]
     pub fn wear_summary(&self) -> String {
         let groove_level = if self.groove_wear.is_empty() {
             0.0
@@ -2854,28 +2752,23 @@ impl ScratchAcousticDsp {
     /// Seeds this pressing's surface character. Two pressings of the same
     /// track crackle like two copies, not two files; zero keeps the classic
     /// pattern.
-    #[wasm_bindgen(js_name = setPressingSeed)]
     pub fn set_pressing_seed(&mut self, seed: u32) {
         self.pressing_seed = seed;
     }
 
-    #[wasm_bindgen(getter, js_name = nativeRpm)]
     pub fn native_rpm(&self) -> f64 {
         self.native_rpm
     }
 
-    #[wasm_bindgen(getter, js_name = platterRotationTurns)]
     pub fn platter_rotation_turns(&self) -> f64 {
         self.platter_rotation_turns
     }
 
     /// Counts rejected deck steps that used the last valid motion state.
-    #[wasm_bindgen(getter, js_name = deckRecoveryCount)]
     pub fn deck_recovery_count(&self) -> u64 {
         self.deck_recovery_count
     }
 
-    #[wasm_bindgen(js_name = setMotion)]
     pub fn set_motion(&mut self, position: f64, rate: f64, impulse: f64) {
         self.target_position = self.normalize_locked_groove_position(
             self.clamp_source_position(position),
@@ -2889,7 +2782,6 @@ impl ScratchAcousticDsp {
         }
     }
 
-    #[wasm_bindgen(js_name = setTransport)]
     pub fn set_transport(
         &mut self,
         hand_contact: bool,
@@ -2941,7 +2833,6 @@ impl ScratchAcousticDsp {
         }
     }
 
-    #[wasm_bindgen(js_name = setPosition)]
     pub fn set_position(&mut self, position: f64, impulse: f64) {
         self.begin_output_seam_repair();
         self.position = self.normalize_locked_groove_position(
@@ -2957,12 +2848,10 @@ impl ScratchAcousticDsp {
         }
     }
 
-    #[wasm_bindgen(js_name = resetPosition)]
     pub fn reset_position_export(&mut self, position: f64) {
         self.reset_position(position);
     }
 
-    #[wasm_bindgen(js_name = render)]
     pub fn render(&mut self, frame_count: u32, output_channel_count: u32) -> u32 {
         let frame_count = frame_count as usize;
         let output_channel_count = (output_channel_count as usize).clamp(1, 2);
@@ -2998,8 +2887,12 @@ impl ScratchAcousticDsp {
             self.rendered_frame_counter += frame_count as u64;
             return u32::try_from(frame_count).unwrap_or(u32::MAX);
         }
-        self.drag_lowpass_state.resize(output_channel_count, 0.0);
-        self.last_output_samples.resize(output_channel_count, 0.0);
+        if self.drag_lowpass_state.len() != output_channel_count {
+            self.drag_lowpass_state.resize(output_channel_count, 0.0);
+        }
+        if self.last_output_samples.len() != output_channel_count {
+            self.last_output_samples.resize(output_channel_count, 0.0);
+        }
         let dt = 1.0 / self.output_sample_rate;
         let hold_frames = (self.output_sample_rate * MOTION_HOLD_SECONDS).max(1.0) as usize;
         let hold_release_frames = (self.output_sample_rate * MOTION_HOLD_RELEASE_SECONDS).max(1.0);
@@ -3014,11 +2907,34 @@ impl ScratchAcousticDsp {
         } else {
             GRIP_RELEASE_SECONDS
         };
-        let grip_alpha = 1.0 - (-1.0 / (self.output_sample_rate * grip_seconds)).exp();
+        let grip_alpha = 1.0 - (-dt / grip_seconds).exp();
+        let gate_alpha = 1.0 - (-dt / 0.0015).exp();
+        let movement_gain_alpha = 1.0 - (-dt / MOVEMENT_GAIN_SECONDS).exp();
+        let release_grip_decay = (-dt / HAND_RELEASE_SECONDS).exp();
+        let free_spin_growth = if self.free_spin_drive_per_second > 0.0 {
+            (self.free_spin_drive_per_second * dt).exp()
+        } else {
+            1.0
+        };
         let rate_scale = self.source_sample_rate / self.output_sample_rate;
         let miss_fade_frames = (self.output_sample_rate * WINDOW_MISS_FADE_SECONDS)
             .round()
             .max(1.0);
+        let edge_fade_frames = (self.source_sample_rate * EDGE_FADE_SECONDS).max(1.0);
+        let programme_end = self.total_frames.max(self.window_end).saturating_sub(2) as f64;
+        let frames_per_turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
+        let has_surface_bed = self.surface_bed.is_some();
+        let surface_enabled = self.config.surface_enabled;
+        let acoustic_enabled = self.config.acoustic_enabled;
+        let voicing_target = self.config.vinyl_voicing.clamp(0.0, 1.0);
+        // The voicing curve only moves when the host selects another character.
+        let voicing_curve = self.config.vinyl_voicing_curve as usize;
+        if self.vinyl_voicing.curve() != voicing_curve {
+            self.vinyl_voicing.set_curve(voicing_curve);
+        }
+        if self.surface_voicing.curve() != voicing_curve {
+            self.surface_voicing.set_curve(voicing_curve);
+        }
 
         let mut rendered_frames = frame_count;
         let mut ended_this_render = false;
@@ -3065,9 +2981,14 @@ impl ScratchAcousticDsp {
                     (self.position - self.target_position) / (hold_release_frames * 0.25);
             }
             let hand_rate = if self.frames_since_motion > hold_frames {
-                self.target_rate
-                    * (-((self.frames_since_motion - hold_frames) as f64) / hold_release_frames)
-                        .exp()
+                if self.target_rate == 0.0 {
+                    0.0
+                } else {
+                    self.target_rate
+                        * (-((self.frames_since_motion - hold_frames) as f64)
+                            / hold_release_frames)
+                            .exp()
+                }
             } else {
                 reckoned_rate
             };
@@ -3078,15 +2999,24 @@ impl ScratchAcousticDsp {
             } else {
                 self.unpowered_throw_rate
             };
-            let corrected_rate = self.advance_deck_mechanics(hand_rate);
+            let corrected_rate = self.advance_deck_mechanics_with_factors(
+                hand_rate,
+                release_grip_decay,
+                free_spin_growth,
+            );
             self.revolution_capture_frame(frame);
             let abs_rate = corrected_rate.abs();
-            let effective_rate = if self.config.acoustic_enabled {
+            let effective_rate = if acoustic_enabled {
                 corrected_rate
                     + sign_nonzero(corrected_rate, held_target_rate)
                         * self.advance_wow_flutter(corrected_rate, rate_scale, abs_rate)
             } else {
                 corrected_rate
+            };
+            let platter_sin = if self.eccentricity_mm > 0.0 || self.warp_mm > 0.0 {
+                (self.platter_rotation_turns * std::f64::consts::TAU).sin()
+            } else {
+                0.0
             };
             // An off-centre hole swings the groove radius the stylus reads
             // once per revolution: pitch deviation is eccentricity over
@@ -3102,12 +3032,7 @@ impl ScratchAcousticDsp {
                 let groove_radius_mm = SINGLE_OUTER_GROOVE_MM
                     + (SINGLE_INNER_GROOVE_MM - SINGLE_OUTER_GROOVE_MM) * walked;
                 let deviation = self.eccentricity_mm / groove_radius_mm;
-                effective_rate
-                    * (1.0
-                        + deviation
-                            * (self.platter_rotation_turns
-                                * std::f64::consts::TAU)
-                                .sin())
+                effective_rate * (1.0 + deviation * platter_sin)
             } else {
                 effective_rate
             };
@@ -3116,34 +3041,30 @@ impl ScratchAcousticDsp {
             // record's angle, and both are smoothed a little so an edge is
             // a chop, not a click.
             let warp_gain = if self.warp_mm > 0.0 {
-                let lift = ((self.platter_rotation_turns * std::f64::consts::TAU).sin()
-                    * 0.5
-                    + 0.5)
-                    .powi(3);
+                let lift = (platter_sin * 0.5 + 0.5).powi(3);
                 1.0 - (self.warp_mm * 0.18).min(0.8) * lift
             } else {
                 1.0
             };
-            let gate_target = if self.angle_gate_sectors > 0 {
+            if self.angle_gate_sectors > 0 {
                 let sector_phase = (self.platter_rotation_turns
                     * f64::from(self.angle_gate_sectors))
                 .rem_euclid(1.0);
-                if sector_phase < 0.5 {
+                let gate_target = if sector_phase < 0.5 {
                     1.0
                 } else {
                     1.0 - self.angle_gate_depth
-                }
+                };
+                self.angle_gate_gain += (gate_target - self.angle_gate_gain) * gate_alpha;
+            } else if (self.angle_gate_gain - 1.0).abs() > 1.0e-12 {
+                self.angle_gate_gain += (1.0 - self.angle_gate_gain) * gate_alpha;
             } else {
-                1.0
-            };
-            let gate_alpha =
-                1.0 - (-1.0 / (self.output_sample_rate * 0.0015)).exp();
-            self.angle_gate_gain += (gate_target - self.angle_gate_gain) * gate_alpha;
+                self.angle_gate_gain = 1.0;
+            }
             // Wear: the stylus takes a little from wherever it passes, and
             // reads back what every earlier pass has taken.
             let worn = if self.groove_wear_rate > 0.0 && !self.groove_wear.is_empty() {
-                let bucket = ((self.position.max(0.0) as usize)
-                    / WEAR_BUCKET_FRAMES)
+                let bucket = ((self.position.max(0.0) as usize) / WEAR_BUCKET_FRAMES)
                     .min(self.groove_wear.len() - 1);
                 if !self.needle_lifted && abs_rate > DEADZONE_RATE {
                     let accumulated = f64::from(self.groove_wear[bucket])
@@ -3158,20 +3079,17 @@ impl ScratchAcousticDsp {
                 self.scratch_gate
                     .process(dt, self.hand_contact, hand_rate, effective_rate)
                     as f32;
-            let movement_gain_target =
-                compute_movement_gain(
-                    abs_rate,
-                    self.config.acoustic_enabled,
-                    self.config.cartridge_velocity_gain,
-                );
+            let movement_gain_target = compute_movement_gain(
+                abs_rate,
+                acoustic_enabled,
+                self.config.cartridge_velocity_gain,
+            );
             if self.movement_gain_state.is_nan() {
                 // First render after a start or reset: the deck is already
                 // wherever it is, so the gain begins there — a deck seeded
                 // at speed renders bit-exact from its first frame.
                 self.movement_gain_state = movement_gain_target;
-            } else {
-                let movement_gain_alpha =
-                    1.0 - (-1.0 / (self.output_sample_rate * MOVEMENT_GAIN_SECONDS)).exp();
+            } else if self.movement_gain_state != movement_gain_target {
                 self.movement_gain_state +=
                     (movement_gain_target - self.movement_gain_state) * movement_gain_alpha;
                 // Converged is equal: steady playback must stay bit-exact.
@@ -3180,129 +3098,144 @@ impl ScratchAcousticDsp {
                 }
             }
             let movement_gain = self.movement_gain_state;
-            let surface_noise = if self.config.surface_enabled {
-                self.next_noise()
-            } else {
-                0.0
-            };
-            let highpassed_noise = if self.config.surface_enabled {
-                surface_noise - self.last_noise
-            } else {
-                0.0
-            };
-            self.last_noise = surface_noise;
-            let near_realtime_distance = (abs_rate - 1.0).abs();
-            let realtime_acceleration_dip =
-                1.0 - 0.88 * (-(near_realtime_distance * near_realtime_distance) / 0.16).exp();
             let rate_delta = (corrected_rate - self.last_effective_rate).abs();
-            let acceleration_noise =
-                (rate_delta * 0.00028 * realtime_acceleration_dip).clamp(0.0, 0.0007);
-            let contact_noise_gain =
-                (compute_contact_noise_gain(abs_rate) + acceleration_noise)
-                    * self.config.texture_scale;
-            let impulse_noise = if self.config.surface_enabled && self.contact_impulse > 0.0001 {
-                self.next_noise()
-                    * self.contact_impulse
-                    * 0.004
-                    * self.config.texture_scale
-                    * self.config.impulse_gain
+            // A turnaround pivot under a live hand flexes the stylus cantilever
+            // against the opposite groove wall even between host pointer updates.
+            // Scaling by `rate_velocity` (rate/s) keeps the bite sample-rate-invariant.
+            if surface_enabled && self.hand_contact && !self.needle_lifted {
+                let abs_accel = self.rate_velocity.abs();
+                let zero_cross = self.last_effective_rate * corrected_rate < 0.0;
+                if zero_cross && abs_accel > 5.0 {
+                    let pivot_bite = (abs_accel / 160.0).clamp(0.04, 0.28);
+                    if pivot_bite > self.contact_impulse {
+                        self.contact_impulse = pivot_bite;
+                    }
+                } else if abs_accel > 120.0 {
+                    let whip_bite = (abs_accel / 600.0).min(0.24);
+                    if whip_bite > self.contact_impulse {
+                        self.contact_impulse = whip_bite;
+                    }
+                }
+            }
+            let (contact_texture, dust_fleck, impulse_noise) = if surface_enabled {
+                let surface_noise = self.next_noise();
+                let highpassed_noise = surface_noise - self.last_noise;
+                self.last_noise = surface_noise;
+                let acceleration_noise = if rate_delta > 0.0 {
+                    let near_realtime_distance = (abs_rate - 1.0).abs();
+                    let realtime_acceleration_dip = 1.0
+                        - 0.88 * (-(near_realtime_distance * near_realtime_distance) / 0.16).exp();
+                    (rate_delta * 0.00028 * realtime_acceleration_dip).clamp(0.0, 0.0007)
+                } else {
+                    0.0
+                };
+                let contact_noise_gain =
+                    (compute_contact_noise_gain(abs_rate) + acceleration_noise)
+                        * self.config.texture_scale;
+                let impulse_noise = if self.contact_impulse > 0.0001 {
+                    self.next_noise()
+                        * self.contact_impulse
+                        * 0.004
+                        * self.config.texture_scale
+                        * self.config.impulse_gain
+                } else {
+                    0.0
+                };
+                let groove_surface = self.compute_position_surface_noise_stereo(
+                    self.position,
+                    abs_rate,
+                    output_channel_count,
+                );
+                let dust_raw = self.compute_dust_fleck_stereo(
+                    self.position,
+                    abs_rate,
+                    output_channel_count,
+                );
+                let dust_gain = self.config.dust_gain;
+                let dust_fleck = [dust_raw[0] * dust_gain, dust_raw[1] * dust_gain];
+                let contact_scale = contact_noise_gain * self.config.contact_gain;
+                let contact_texture = [
+                    (groove_surface[0] * 0.76 + highpassed_noise * 0.18) * contact_scale,
+                    (groove_surface[1] * 0.76 + highpassed_noise * 0.18) * contact_scale,
+                ];
+                (contact_texture, dust_fleck, impulse_noise)
             } else {
-                0.0
+                self.last_noise = 0.0;
+                ([0.0, 0.0], [0.0, 0.0], 0.0)
             };
-            let groove_surface = if self.config.surface_enabled {
-                self.compute_position_surface_noise(self.position, abs_rate)
-            } else {
-                0.0
-            };
-            let source_texture_gain = if self.config.acoustic_enabled {
+            let source_texture_gain = if acoustic_enabled {
                 compute_source_texture_gain(abs_rate, rate_delta)
                     * self.config.texture_scale
                     * self.config.source_texture_gain
             } else {
                 0.0
             };
-            let dust_fleck = if self.config.surface_enabled {
-                self.compute_dust_fleck(self.position, abs_rate) * self.config.dust_gain
+            // Inner-groove linear velocity halves toward the label, tightening
+            // physical groove curvature for the stylus tip. Only active when
+            // opt-in stylus tracing limit is enabled so default playback stays
+            // bit-exact.
+            let inner_groove_tracing_factor = if self.config.stylus_tracing_limit > 0.0
+                && self.total_frames > 0
+            {
+                let walked = (self.position / self.total_frames as f64).clamp(0.0, 1.0);
+                let groove_radius_mm = SINGLE_OUTER_GROOVE_MM
+                    + (SINGLE_INNER_GROOVE_MM - SINGLE_OUTER_GROOVE_MM) * walked;
+                SINGLE_OUTER_GROOVE_MM / groove_radius_mm
             } else {
-                0.0
-            };
-            let contact_texture = if self.config.surface_enabled {
-                (groove_surface * 0.76 + highpassed_noise * 0.18)
-                    * contact_noise_gain
-                    * self.config.contact_gain
-            } else {
-                0.0
+                1.0
             };
             // A stylus pinned against a clamped record edge reads nothing:
             // fade the programme out approaching the pin instead of holding
             // a full-level frozen sample there.
-            let edge_fade_frames = (self.source_sample_rate * EDGE_FADE_SECONDS).max(1.0);
-            let programme_end = self.total_frames.max(self.window_end).saturating_sub(2) as f64;
-            let start_distance = self.position.max(0.0);
-            let end_distance = (programme_end - self.position).max(0.0);
-            // Only the edge being pushed into fades; playing away from an
-            // edge stays bit-exact.
-            let pinned_distance = if effective_rate < 0.0 {
-                start_distance
-            } else if effective_rate > 0.0 {
-                end_distance
-            } else {
-                start_distance.min(end_distance)
-            };
-            let edge_gain = if self.surface_bed.is_some() {
+            let edge_gain = if has_surface_bed {
                 1.0
             } else {
+                let start_distance = self.position.max(0.0);
+                let end_distance = (programme_end - self.position).max(0.0);
+                // Only the edge being pushed into fades; playing away from an
+                // edge stays bit-exact.
+                let pinned_distance = if effective_rate < 0.0 {
+                    start_distance
+                } else if effective_rate > 0.0 {
+                    end_distance
+                } else {
+                    start_distance.min(end_distance)
+                };
                 smoothstep_unit(pinned_distance / edge_fade_frames)
             };
             let source_direction = sign_nonzero(effective_rate, held_target_rate);
-            let drag_alpha = if self.config.acoustic_enabled {
+            let drag_alpha = if acoustic_enabled {
                 self.drag_lowpass_alpha(abs_rate)
             } else {
                 1.0
             };
+            let needs_derivatives = source_texture_gain > 0.0
+                || (self.config.stylus_tracing_limit > 0.0 && abs_rate > 0.75);
             let mut missed_window = false;
             let mut programme = [0.0_f64; 2];
-            let mut source_textures = [0.0_f64; 2];
 
             // The preamp's de-emphasis curve does not move with the record, so
             // the tilt is shaped by how fast the groove is actually passing.
             if self.config.riaa_speed_tilt {
-                let alpha =
-                    1.0 - (-1.0 / (self.output_sample_rate * MOVEMENT_GAIN_SECONDS)).exp();
-                self.riaa_tilt.follow_rate(abs_rate, alpha);
+                self.riaa_tilt.follow_rate(abs_rate, movement_gain_alpha);
             }
             // The opt-in fixed mismatch eases toward its configured rate from
             // the same warm state, so a change never restructures the filter in
             // one sample. At the default 1.0 it is bit-exact and costless.
-            {
-                let alpha =
-                    1.0 - (-1.0 / (self.output_sample_rate * MOVEMENT_GAIN_SECONDS)).exp();
-                self.riaa_voicing
-                    .follow_rate(self.config.riaa_voicing_rate, alpha);
-            }
+            self.riaa_voicing
+                .follow_rate(self.config.riaa_voicing_rate, movement_gain_alpha);
             // Same easing for the voicing blend, so switching the stage on or
             // off ramps over a few milliseconds instead of stepping.
-            let voicing_target = self.config.vinyl_voicing.clamp(0.0, 1.0);
             if self.voicing_mix.is_nan() {
                 self.voicing_mix = voicing_target;
-            } else {
-                let voicing_alpha =
-                    1.0 - (-1.0 / (self.output_sample_rate * MOVEMENT_GAIN_SECONDS)).exp();
-                self.voicing_mix += (voicing_target - self.voicing_mix) * voicing_alpha;
+            } else if self.voicing_mix != voicing_target {
+                self.voicing_mix += (voicing_target - self.voicing_mix) * movement_gain_alpha;
                 // Converged is equal: a fully-on or fully-off stage is exact.
                 if (self.voicing_mix - voicing_target).abs() < 1.0e-6 {
                     self.voicing_mix = voicing_target;
                 }
             }
             let voicing_mix = self.voicing_mix;
-            // The curve only moves when the host selects another character.
-            let voicing_curve = self.config.vinyl_voicing_curve as usize;
-            if self.vinyl_voicing.curve() != voicing_curve {
-                self.vinyl_voicing.set_curve(voicing_curve);
-            }
-            if self.surface_voicing.curve() != voicing_curve {
-                self.surface_voicing.set_curve(voicing_curve);
-            }
 
             for channel_index in 0..output_channel_count {
                 if self.needle_lifted {
@@ -3312,7 +3245,12 @@ impl ScratchAcousticDsp {
                 // Original: a stationary stylus (movementGain 0) never reads the window and
                 // never flags a window miss — the sample is a plain 0 through the drag filter.
                 let detail = if movement_gain > 0.0 {
-                    self.sample_channel(source_index, self.position, effective_rate * rate_scale)
+                    self.sample_channel(
+                        source_index,
+                        self.position,
+                        effective_rate * rate_scale,
+                        needs_derivatives,
+                    )
                 } else {
                     Some((0.0, 0.0, 0.0))
                 };
@@ -3325,7 +3263,7 @@ impl ScratchAcousticDsp {
                         let drag_state = self.drag_lowpass_state[channel_index];
                         let tracing_alpha = stylus_tracing_alpha(
                             drag_alpha,
-                            curvature,
+                            curvature * inner_groove_tracing_factor,
                             abs_rate,
                             self.config.stylus_tracing_limit,
                         )
@@ -3335,9 +3273,13 @@ impl ScratchAcousticDsp {
                         self.drag_lowpass_state[channel_index] = filtered;
                         let music = filtered * movement_gain * OUTPUT_GAIN;
                         self.last_output_samples[channel_index] = music;
-                        let texture = ((slope * 0.48 + curvature * 0.86) * source_direction)
-                            .clamp(-1.0, 1.0)
-                            * source_texture_gain;
+                        let texture = if source_texture_gain > 0.0 {
+                            ((slope * 0.48 + curvature * 0.86) * source_direction)
+                                .clamp(-1.0, 1.0)
+                                * source_texture_gain
+                        } else {
+                            0.0
+                        };
                         (music, texture)
                     }
                 };
@@ -3349,15 +3291,14 @@ impl ScratchAcousticDsp {
                     && movement_gain > 0.0
                     && !self.needle_lifted
                 {
-                    let frames_per_turn = self.source_sample_rate * 60.0
-                        / self.native_rpm.max(1.0);
-                    let tap_position = self.position
-                        - self.stylus_tap_degrees / 360.0 * frames_per_turn;
+                    let tap_position =
+                        self.position - self.stylus_tap_degrees / 360.0 * frames_per_turn;
                     let tap = if tap_position >= 0.0 {
                         self.sample_channel(
                             source_index,
                             tap_position,
                             effective_rate * rate_scale,
+                            false,
                         )
                         .map(|(sample, _, _)| sample)
                         .unwrap_or(0.0)
@@ -3367,11 +3308,7 @@ impl ScratchAcousticDsp {
                     let state = self.tap_lowpass_state[channel_index];
                     let dulled = state + (tap - state) * 0.35;
                     self.tap_lowpass_state[channel_index] = dulled;
-                    music
-                        + dulled
-                            * self.stylus_tap_level
-                            * movement_gain
-                            * OUTPUT_GAIN
+                    music + dulled * self.stylus_tap_level * movement_gain * OUTPUT_GAIN
                 } else {
                     music
                 };
@@ -3393,7 +3330,6 @@ impl ScratchAcousticDsp {
                         .process(channel_index, staged, voicing_mix);
                 }
                 programme[channel_index] = staged;
-                source_textures[channel_index] = 0.0;
             }
 
             let programme = self.high_frequency_acceleration_limiter.process_frame(
@@ -3402,6 +3338,8 @@ impl ScratchAcousticDsp {
                 self.output_sample_rate,
                 self.config.high_frequency_acceleration_limit,
             );
+            let combined_programme_gain =
+                self.window_programme_gain * edge_gain * warp_gain * self.angle_gate_gain;
             for channel_index in 0..output_channel_count {
                 let output_index = frame * output_channel_count + channel_index;
                 if self.needle_lifted {
@@ -3411,7 +3349,7 @@ impl ScratchAcousticDsp {
                 // Wear's crackle rides outside the gate — the groove's
                 // damage keeps hissing while the gate chops the music,
                 // which is what a gated worn record does.
-                let wear_crackle = if worn > 0.0 && self.config.surface_enabled {
+                let wear_crackle = if worn > 0.0 && surface_enabled {
                     self.next_noise()
                         * worn
                         * 0.012
@@ -3423,20 +3361,17 @@ impl ScratchAcousticDsp {
                 // The surface bed and the wear crackle are stylus output too,
                 // so the phono stage colours them with the same curve. They
                 // still ride outside the gate above.
-                let surface_bed = contact_texture + dust_fleck + impulse_noise + wear_crackle;
+                let surface_bed = contact_texture[channel_index]
+                    + dust_fleck[channel_index]
+                    + impulse_noise
+                    + wear_crackle;
                 let surface_bed = if voicing_mix > 0.0 {
                     self.surface_voicing
                         .process(channel_index, surface_bed, voicing_mix)
                 } else {
                     surface_bed
                 };
-                let mixed = (programme[channel_index]
-                    + source_textures[channel_index])
-                    * self.window_programme_gain
-                    * edge_gain
-                    * warp_gain
-                    * self.angle_gate_gain
-                    + surface_bed;
+                let mixed = programme[channel_index] * combined_programme_gain + surface_bed;
                 // A clamp rectifies overs into broadband grit; tanh folds
                 // them the way a saturating stage does. Unity slope at
                 // silence keeps small signals identical either way.
@@ -3546,7 +3481,6 @@ impl ScratchAcousticDsp {
         self.output = output;
     }
 
-    #[wasm_bindgen(js_name = renderWindowMissing)]
     pub fn render_window_missing(&mut self, frame_count: u32, output_channel_count: u32) {
         let frame_count = frame_count as usize;
         let output_channel_count = (output_channel_count as usize).clamp(1, 2);
@@ -3583,7 +3517,6 @@ impl ScratchAcousticDsp {
     /// Render only cartridge/surface foley while keeping the programme readhead
     /// fixed. Lead-in and run-out are physical platter regions, not permission
     /// to sample the first or last seconds of programme audio underneath them.
-    #[wasm_bindgen(js_name = renderSurface)]
     pub fn render_surface(&mut self, frame_count: u32, output_channel_count: u32) {
         let frame_count = frame_count as usize;
         let output_channel_count = (output_channel_count as usize).clamp(1, 2);
@@ -3597,8 +3530,14 @@ impl ScratchAcousticDsp {
 
         let dt = 1.0 / self.output_sample_rate;
         let rate_scale = self.source_sample_rate / self.output_sample_rate;
+        let release_grip_decay = (-dt / HAND_RELEASE_SECONDS).exp();
+        let free_spin_growth = if self.free_spin_drive_per_second > 0.0 {
+            (self.free_spin_drive_per_second * dt).exp()
+        } else {
+            1.0
+        };
         for frame in 0..frame_count {
-            self.advance_deck_mechanics(0.0);
+            self.advance_deck_mechanics_with_factors(0.0, release_grip_decay, free_spin_growth);
             let abs_rate = self.rate.abs();
             self.last_effective_rate = if self.config.acoustic_enabled {
                 self.rate
@@ -3614,71 +3553,33 @@ impl ScratchAcousticDsp {
         self.apply_output_gain(frame_count, output_channel_count);
     }
 
-    #[wasm_bindgen(getter, js_name = outputPtr)]
     pub fn output_ptr(&self) -> *const f32 {
         self.output.as_ptr()
     }
 
-    #[wasm_bindgen(getter, js_name = outputLen)]
     pub fn output_len(&self) -> usize {
         self.output.len()
     }
 
-    #[wasm_bindgen(getter)]
     pub fn position(&self) -> f64 {
         self.position
     }
 
-    #[wasm_bindgen(getter, js_name = effectiveRate)]
     pub fn effective_rate(&self) -> f64 {
         self.last_effective_rate
     }
 
-    #[wasm_bindgen(js_name = takeWindowRequest)]
     pub fn take_window_request(&mut self) -> f64 {
         self.requested_window_position.take().unwrap_or(-1.0)
     }
 
-    #[wasm_bindgen(js_name = takeEnded)]
     pub fn take_ended(&mut self) -> bool {
         let ended = self.ended;
         self.ended = false;
         ended
     }
 
-    /// Decoded needle-surface asset PCM (original `assets/audio/needle-surface.opus`),
-    /// provided by the host off the real-time thread.
-    #[wasm_bindgen(js_name = setSurfaceAsset)]
-    pub fn set_surface_asset(&mut self, channels: Array, sample_rate: f64) -> Result<(), JsValue> {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
-            return Err(JsValue::from_str(
-                "surface asset sampleRate must be positive",
-            ));
-        }
-        let mut copied = Vec::with_capacity(channels.length() as usize);
-        for value in channels.iter() {
-            if !value.is_instance_of::<Float32Array>() {
-                return Err(JsValue::from_str(
-                    "surface asset channels must be Float32Array values",
-                ));
-            }
-            let typed = Float32Array::new(&value);
-            let mut samples = vec![0.0_f32; typed.length() as usize];
-            typed.copy_to(&mut samples);
-            copied.push(samples);
-        }
-        if copied.is_empty() || copied[0].is_empty() {
-            return Err(JsValue::from_str(
-                "surface asset requires at least one non-empty channel",
-            ));
-        }
-        self.surface_asset = Arc::new(copied);
-        self.surface_asset_rate = sample_rate;
-        Ok(())
-    }
-
     /// Mobile speaker compensation (original `resolveNeedleSurfaceGain`: ×2.25 on mobile).
-    #[wasm_bindgen(js_name = setSurfaceGainMultiplier)]
     pub fn set_surface_gain_multiplier(&mut self, multiplier: f64) {
         self.surface_gain_multiplier = if multiplier.is_finite() && multiplier > 0.0 {
             multiplier
@@ -3688,7 +3589,6 @@ impl ScratchAcousticDsp {
     }
 
     /// Start the lead-in (region 0) or deadwax (region 1) surface bed.
-    #[wasm_bindgen(js_name = startSurfaceRegion)]
     pub fn start_surface_region(&mut self, region: u8, duration_seconds: f64) {
         if !(duration_seconds > 0.0) || self.needle_lifted || !self.config.surface_enabled {
             return;
@@ -3723,13 +3623,11 @@ impl ScratchAcousticDsp {
         });
     }
 
-    #[wasm_bindgen(js_name = stopSurfaceRegion)]
     pub fn stop_surface_region(&mut self) {
         self.surface_bed = None;
     }
 
     /// One-shot needle-drop foley: stylus thump plus a settling crackle burst.
-    #[wasm_bindgen(js_name = triggerNeedleDrop)]
     pub fn trigger_needle_drop(&mut self) {
         if self.needle_lifted || !self.config.surface_enabled {
             return;
@@ -3754,7 +3652,6 @@ impl ScratchAcousticDsp {
     }
 
     /// Starts a lighter stylus-release thump and a short crackle burst.
-    #[wasm_bindgen(js_name = triggerNeedleLift)]
     pub fn trigger_needle_lift(&mut self) {
         if !self.config.surface_enabled {
             return;
@@ -3779,24 +3676,687 @@ impl ScratchAcousticDsp {
     }
 }
 
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+impl ScratchAcousticDsp {
+    #[wasm_bindgen(constructor)]
+    pub fn wasm_new(output_sample_rate: f64, config: JsValue) -> Result<ScratchAcousticDsp, JsValue> {
+        let config = if config.is_null() || config.is_undefined() {
+            AcousticConfig::default()
+        } else {
+            serde_wasm_bindgen::from_value(config)
+                .map_err(|error| JsValue::from_str(&error.to_string()))?
+        };
+        Self::validate_config(output_sample_rate, config).map_err(JsValue::from_str)?;
+        Ok(Self::new_internal(output_sample_rate, config))
+    }
+
+    #[wasm_bindgen(js_name = prepareWindow)]
+    pub fn wasm_prepare_window(&mut self, channel_count: u32, length: u32) -> Result<(), JsValue> {
+        self.prepare_window(channel_count, length).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = windowChannelPtr)]
+    pub fn wasm_window_channel_ptr(&mut self, channel_index: u32) -> *mut f32 {
+        self.window_channel_ptr(channel_index)
+    }
+
+    #[wasm_bindgen(js_name = commitWindow)]
+    pub fn wasm_commit_window(
+        &mut self,
+        source_sample_rate: f64,
+        window_start: u32,
+        total_frames: u32,
+        reset_position: Option<f64>,
+    ) -> Result<(), JsValue> {
+        self.commit_window(source_sample_rate, window_start, total_frames, reset_position)
+            .map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = clearWindow)]
+    pub fn wasm_clear_window(&mut self) {
+        self.clear_window();
+    }
+
+    #[wasm_bindgen(js_name = start)]
+    pub fn wasm_start(&mut self) {
+        self.start();
+    }
+
+    #[wasm_bindgen(js_name = stop)]
+    pub fn wasm_stop(&mut self) {
+        self.stop();
+    }
+
+    #[wasm_bindgen(js_name = setEffects)]
+    pub fn wasm_set_effects(&mut self, acoustic_enabled: bool, surface_enabled: bool) {
+        self.set_effects(acoustic_enabled, surface_enabled);
+    }
+
+    #[wasm_bindgen(js_name = setManualFaderGain)]
+    pub fn wasm_set_manual_fader_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_manual_fader_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setManualCrossfader)]
+    pub fn wasm_set_manual_crossfader(&mut self, position: f64) -> Result<(), JsValue> {
+        self.set_manual_crossfader(position).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = manualFaderGain)]
+    pub fn wasm_manual_fader_gain(&self) -> f64 {
+        self.manual_fader_gain()
+    }
+
+    #[wasm_bindgen(js_name = setMomentaryCrossfaderOverride)]
+    pub fn wasm_set_momentary_crossfader_override(&mut self, active: bool, open: bool) {
+        self.set_momentary_crossfader_override(active, open);
+    }
+
+    #[wasm_bindgen(js_name = set_crossfader_touch_override)]
+    pub fn wasm_set_crossfader_touch_override(&mut self, active: bool, gain: f64) {
+        self.set_crossfader_touch_override(active, gain);
+    }
+
+    #[wasm_bindgen(getter, js_name = audibleCrossfaderGain)]
+    pub fn wasm_audible_crossfader_gain(&self) -> f64 {
+        self.audible_crossfader_gain()
+    }
+
+    #[wasm_bindgen(js_name = setOutputGain)]
+    pub fn wasm_set_output_gain(&mut self, gain: f64, ramp_ms: f64) -> Result<(), JsValue> {
+        self.set_output_gain(gain, ramp_ms).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = captureReplayState)]
+    pub fn wasm_capture_replay_state(&mut self) {
+        self.capture_replay_state();
+    }
+
+    #[wasm_bindgen(js_name = restoreReplayState)]
+    pub fn wasm_restore_replay_state(&mut self) -> bool {
+        self.restore_replay_state()
+    }
+
+    #[wasm_bindgen(js_name = beginDeterministicReplay)]
+    pub fn wasm_begin_deterministic_replay(
+        &mut self,
+        position: f64,
+        rotation_turns: f64,
+        replay_seed: u32,
+    ) -> Result<(), JsValue> {
+        self.begin_deterministic_replay(position, rotation_turns, replay_seed)
+            .map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = beginDeterministicReplayFrom)]
+    pub fn wasm_begin_deterministic_replay_from(
+        &mut self,
+        position: f64,
+        rotation_turns: f64,
+        replay_seed: u32,
+        rate: f64,
+    ) -> Result<(), JsValue> {
+        self.begin_deterministic_replay_from(position, rotation_turns, replay_seed, rate)
+            .map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = armRevolutionCapture)]
+    pub fn wasm_arm_revolution_capture(
+        &mut self,
+        start_position: f64,
+        max_frames: u32,
+        replay_seed: u32,
+    ) -> Result<(), JsValue> {
+        self.arm_revolution_capture(start_position, max_frames, replay_seed)
+            .map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = cancelRevolutionCapture)]
+    pub fn wasm_cancel_revolution_capture(&mut self) {
+        self.cancel_revolution_capture();
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureArmed)]
+    pub fn wasm_revolution_capture_armed(&self) -> bool {
+        self.revolution_capture_armed()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureBegan)]
+    pub fn wasm_revolution_capture_began(&self) -> bool {
+        self.revolution_capture_began()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureDone)]
+    pub fn wasm_revolution_capture_done(&self) -> bool {
+        self.revolution_capture_done()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureOverflowed)]
+    pub fn wasm_revolution_capture_overflowed(&self) -> bool {
+        self.revolution_capture_overflowed()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureStartFrame)]
+    pub fn wasm_revolution_capture_start_frame(&self) -> f64 {
+        self.revolution_capture_start_frame()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureEndFrame)]
+    pub fn wasm_revolution_capture_end_frame(&self) -> f64 {
+        self.revolution_capture_end_frame()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureStartPosition)]
+    pub fn wasm_revolution_capture_start_position(&self) -> f64 {
+        self.revolution_capture_start_position()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureStartRotationTurns)]
+    pub fn wasm_revolution_capture_start_rotation_turns(&self) -> f64 {
+        self.revolution_capture_start_rotation_turns()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureChannels)]
+    pub fn wasm_revolution_capture_channels(&self) -> u32 {
+        self.revolution_capture_channels()
+    }
+
+    #[wasm_bindgen(getter, js_name = revolutionCaptureFrames)]
+    pub fn wasm_revolution_capture_frames(&self) -> u32 {
+        self.revolution_capture_frames()
+    }
+
+    #[wasm_bindgen(js_name = takeRevolutionCapture)]
+    pub fn wasm_take_revolution_capture(&mut self) -> Vec<f32> {
+        self.take_revolution_capture()
+    }
+
+    #[wasm_bindgen(getter, js_name = renderedFrames)]
+    pub fn wasm_rendered_frames(&self) -> f64 {
+        self.rendered_frames()
+    }
+
+    #[wasm_bindgen(js_name = setHighFrequencyAccelerationLimit)]
+    pub fn wasm_set_high_frequency_acceleration_limit(&mut self, strength: f64) -> Result<(), JsValue> {
+        self.set_high_frequency_acceleration_limit(strength).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = highFrequencyAccelerationLimit)]
+    pub fn wasm_high_frequency_acceleration_limit(&self) -> f64 {
+        self.high_frequency_acceleration_limit()
+    }
+
+    #[wasm_bindgen(js_name = setStylusTracingLimit)]
+    pub fn wasm_set_stylus_tracing_limit(&mut self, strength: f64) -> Result<(), JsValue> {
+        self.set_stylus_tracing_limit(strength).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = stylusTracingLimit)]
+    pub fn wasm_stylus_tracing_limit(&self) -> f64 {
+        self.stylus_tracing_limit()
+    }
+
+    #[wasm_bindgen(js_name = setTextureScale)]
+    pub fn wasm_set_texture_scale(&mut self, scale: f64) -> Result<(), JsValue> {
+        self.set_texture_scale(scale).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = textureScale)]
+    pub fn wasm_texture_scale(&self) -> f64 {
+        self.texture_scale()
+    }
+
+    #[wasm_bindgen(js_name = setContactGain)]
+    pub fn wasm_set_contact_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_contact_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = contactGain)]
+    pub fn wasm_contact_gain(&self) -> f64 {
+        self.contact_gain()
+    }
+
+    #[wasm_bindgen(js_name = setDustGain)]
+    pub fn wasm_set_dust_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_dust_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = dustGain)]
+    pub fn wasm_dust_gain(&self) -> f64 {
+        self.dust_gain()
+    }
+
+    #[wasm_bindgen(js_name = setImpulseGain)]
+    pub fn wasm_set_impulse_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_impulse_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = impulseGain)]
+    pub fn wasm_impulse_gain(&self) -> f64 {
+        self.impulse_gain()
+    }
+
+    #[wasm_bindgen(js_name = setWearGain)]
+    pub fn wasm_set_wear_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_wear_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = wearGain)]
+    pub fn wasm_wear_gain(&self) -> f64 {
+        self.wear_gain()
+    }
+
+    #[wasm_bindgen(js_name = setSourceTextureGain)]
+    pub fn wasm_set_source_texture_gain(&mut self, gain: f64) -> Result<(), JsValue> {
+        self.set_source_texture_gain(gain).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = sourceTextureGain)]
+    pub fn wasm_source_texture_gain(&self) -> f64 {
+        self.source_texture_gain()
+    }
+
+    #[wasm_bindgen(js_name = setRiaaSpeedTilt)]
+    pub fn wasm_set_riaa_speed_tilt(&mut self, enabled: bool) {
+        self.set_riaa_speed_tilt(enabled);
+    }
+
+    #[wasm_bindgen(getter, js_name = riaaSpeedTilt)]
+    pub fn wasm_riaa_speed_tilt(&self) -> bool {
+        self.riaa_speed_tilt()
+    }
+
+    #[wasm_bindgen(js_name = setRiaaVoicing)]
+    pub fn wasm_set_riaa_voicing(&mut self, rate: f64) -> Result<(), JsValue> {
+        self.set_riaa_voicing(rate).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = riaaVoicing)]
+    pub fn wasm_riaa_voicing(&self) -> f64 {
+        self.riaa_voicing()
+    }
+
+    #[wasm_bindgen(js_name = setVinylVoicing)]
+    pub fn wasm_set_vinyl_voicing(&mut self, amount: f64) -> Result<(), JsValue> {
+        self.set_vinyl_voicing(amount).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = vinylVoicing)]
+    pub fn wasm_vinyl_voicing(&self) -> f64 {
+        self.vinyl_voicing()
+    }
+
+    #[wasm_bindgen(js_name = setVinylVoicingCurve)]
+    pub fn wasm_set_vinyl_voicing_curve(&mut self, curve: u32) -> Result<(), JsValue> {
+        self.set_vinyl_voicing_curve(curve).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = vinylVoicingCurve)]
+    pub fn wasm_vinyl_voicing_curve(&self) -> u32 {
+        self.vinyl_voicing_curve()
+    }
+
+    #[wasm_bindgen(js_name = setSoftClip)]
+    pub fn wasm_set_soft_clip(&mut self, enabled: bool) {
+        self.set_soft_clip(enabled);
+    }
+
+    #[wasm_bindgen(getter, js_name = softClip)]
+    pub fn wasm_soft_clip(&self) -> bool {
+        self.soft_clip()
+    }
+
+    #[wasm_bindgen(js_name = setScratchPreset)]
+    pub fn wasm_set_scratch_preset(&mut self, name: &str) -> Result<(), JsValue> {
+        self.set_scratch_preset(name).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setScratchClicks)]
+    pub fn wasm_set_scratch_clicks(&mut self, clicks: u8) {
+        self.set_scratch_clicks(clicks);
+    }
+
+    #[wasm_bindgen(js_name = setScratchGateAlgorithmVersion)]
+    pub fn wasm_set_scratch_gate_algorithm_version(&mut self, version: u32) {
+        self.set_scratch_gate_algorithm_version(version);
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchPreset)]
+    pub fn wasm_scratch_preset(&self) -> String {
+        self.scratch_preset()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchClicks)]
+    pub fn wasm_scratch_clicks(&self) -> u8 {
+        self.scratch_clicks()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchGateAlgorithmVersion)]
+    pub fn wasm_scratch_gate_algorithm_version(&self) -> u32 {
+        self.scratch_gate_algorithm_version()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchGate)]
+    pub fn wasm_scratch_gate(&self) -> f64 {
+        self.scratch_gate()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchGateTarget)]
+    pub fn wasm_scratch_gate_target(&self) -> f64 {
+        self.scratch_gate_target()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchDirection)]
+    pub fn wasm_scratch_direction(&self) -> i32 {
+        self.scratch_direction()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchMoving)]
+    pub fn wasm_scratch_moving(&self) -> bool {
+        self.scratch_moving()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchGatePhase)]
+    pub fn wasm_scratch_gate_phase(&self) -> f64 {
+        self.scratch_gate_phase()
+    }
+
+    #[wasm_bindgen(getter, js_name = scratchStrokeProgress)]
+    pub fn wasm_scratch_stroke_progress(&self) -> f64 {
+        self.scratch_stroke_progress()
+    }
+
+    #[wasm_bindgen(js_name = setNeedleLifted)]
+    pub fn wasm_set_needle_lifted(&mut self, lifted: bool) {
+        self.set_needle_lifted(lifted);
+    }
+
+    #[wasm_bindgen(js_name = setHandServo)]
+    pub fn wasm_set_hand_servo(&mut self, stabilization_seconds: f64, max_correction_rad_s: f64) {
+        self.set_hand_servo(stabilization_seconds, max_correction_rad_s);
+    }
+
+    #[wasm_bindgen(js_name = setNativeRpm)]
+    pub fn wasm_set_native_rpm(&mut self, native_rpm: f64) -> Result<(), JsValue> {
+        self.set_native_rpm(native_rpm).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setSlipmatResponse)]
+    pub fn wasm_set_slipmat_response(&mut self, slip: f64) -> Result<(), JsValue> {
+        self.set_slipmat_response(slip).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setBearingFriction)]
+    pub fn wasm_set_bearing_friction(&mut self, scale: f64) -> Result<(), JsValue> {
+        self.set_bearing_friction(scale).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setFreeSpinDrive)]
+    pub fn wasm_set_free_spin_drive(&mut self, per_second: f64) -> Result<(), JsValue> {
+        self.set_free_spin_drive(per_second).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setPressDefects)]
+    pub fn wasm_set_press_defects(
+        &mut self,
+        eccentricity_mm: f64,
+        warp_mm: f64,
+    ) -> Result<(), JsValue> {
+        self.set_press_defects(eccentricity_mm, warp_mm).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setStylusTap)]
+    pub fn wasm_set_stylus_tap(&mut self, degrees: f64, level: f64) -> Result<(), JsValue> {
+        self.set_stylus_tap(degrees, level).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setAngleGate)]
+    pub fn wasm_set_angle_gate(&mut self, sectors: u32, depth: f64) -> Result<(), JsValue> {
+        self.set_angle_gate(sectors, depth).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setVinylVfx)]
+    pub fn wasm_set_vinyl_vfx(&mut self, scene: u32, amount: f64) -> Result<(), JsValue> {
+        self.set_vinyl_vfx(scene, amount).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setLockedGroove)]
+    pub fn wasm_set_locked_groove(&mut self, start_frame: f64) -> Result<(), JsValue> {
+        self.set_locked_groove(start_frame).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = setGrooveWear)]
+    pub fn wasm_set_groove_wear(&mut self, rate: f64) -> Result<(), JsValue> {
+        self.set_groove_wear(rate).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(js_name = grooveWearMap)]
+    pub fn wasm_groove_wear_map(&self) -> Vec<f32> {
+        self.groove_wear_map()
+    }
+
+    #[wasm_bindgen(js_name = restoreGrooveWearMap)]
+    pub fn wasm_restore_groove_wear_map(&mut self, map: &[f32]) {
+        self.restore_groove_wear_map(map);
+    }
+
+    #[wasm_bindgen(js_name = haloWearMap)]
+    pub fn wasm_halo_wear_map(&self) -> Vec<f32> {
+        self.halo_wear_map()
+    }
+
+    #[wasm_bindgen(js_name = restoreHaloWearMap)]
+    pub fn wasm_restore_halo_wear_map(&mut self, map: &[f32]) {
+        self.restore_halo_wear_map(map);
+    }
+
+    #[wasm_bindgen(js_name = seedTakeCapture)]
+    pub fn wasm_seed_take_capture(&mut self, replay_seed: u32) {
+        self.seed_take_capture(replay_seed);
+    }
+
+    #[wasm_bindgen(js_name = resetWear)]
+    pub fn wasm_reset_wear(&mut self, scope: &str) -> Result<(), JsValue> {
+        self.reset_wear(scope).map_err(JsValue::from_str)
+    }
+
+    #[wasm_bindgen(getter, js_name = grooveWearLevel)]
+    pub fn wasm_groove_wear_level(&self) -> f64 {
+        self.groove_wear_level()
+    }
+
+    #[wasm_bindgen(getter, js_name = grooveWearPeak)]
+    pub fn wasm_groove_wear_peak(&self) -> f64 {
+        self.groove_wear_peak()
+    }
+
+    #[wasm_bindgen(getter, js_name = grooveWearBuckets)]
+    pub fn wasm_groove_wear_buckets(&self) -> u32 {
+        self.groove_wear_buckets()
+    }
+
+    #[wasm_bindgen(getter, js_name = haloWearLevel)]
+    pub fn wasm_halo_wear_level(&self) -> f64 {
+        self.halo_wear_level()
+    }
+
+    #[wasm_bindgen(getter, js_name = haloWearPeak)]
+    pub fn wasm_halo_wear_peak(&self) -> f64 {
+        self.halo_wear_peak()
+    }
+
+    #[wasm_bindgen(getter, js_name = polarFill)]
+    pub fn wasm_polar_fill(&self) -> f64 {
+        self.polar_fill()
+    }
+
+    #[wasm_bindgen(getter, js_name = wearBytes)]
+    pub fn wasm_wear_bytes(&self) -> u32 {
+        self.wear_bytes()
+    }
+
+    #[wasm_bindgen(js_name = wearSummary)]
+    pub fn wasm_wear_summary(&self) -> String {
+        self.wear_summary()
+    }
+
+    #[wasm_bindgen(js_name = setPressingSeed)]
+    pub fn wasm_set_pressing_seed(&mut self, seed: u32) {
+        self.set_pressing_seed(seed);
+    }
+
+    #[wasm_bindgen(getter, js_name = nativeRpm)]
+    pub fn wasm_native_rpm(&self) -> f64 {
+        self.native_rpm()
+    }
+
+    #[wasm_bindgen(getter, js_name = platterRotationTurns)]
+    pub fn wasm_platter_rotation_turns(&self) -> f64 {
+        self.platter_rotation_turns()
+    }
+
+    #[wasm_bindgen(getter, js_name = deckRecoveryCount)]
+    pub fn wasm_deck_recovery_count(&self) -> u64 {
+        self.deck_recovery_count()
+    }
+
+    #[wasm_bindgen(js_name = setMotion)]
+    pub fn wasm_set_motion(&mut self, position: f64, rate: f64, impulse: f64) {
+        self.set_motion(position, rate, impulse);
+    }
+
+    #[wasm_bindgen(js_name = setTransport)]
+    pub fn wasm_set_transport(
+        &mut self,
+        hand_contact: bool,
+        motor_rate: f64,
+        hand_rate: f64,
+        grip: f64,
+    ) {
+        self.set_transport(hand_contact, motor_rate, hand_rate, grip);
+    }
+
+    #[wasm_bindgen(js_name = setPosition)]
+    pub fn wasm_set_position(&mut self, position: f64, impulse: f64) {
+        self.set_position(position, impulse);
+    }
+
+    #[wasm_bindgen(js_name = resetPosition)]
+    pub fn wasm_reset_position(&mut self, position: f64) {
+        self.reset_position_export(position);
+    }
+
+    #[wasm_bindgen(js_name = render)]
+    pub fn wasm_render(&mut self, frame_count: u32, output_channel_count: u32) -> u32 {
+        self.render(frame_count, output_channel_count)
+    }
+
+    #[wasm_bindgen(js_name = renderWindowMissing)]
+    pub fn wasm_render_window_missing(&mut self, frame_count: u32, output_channel_count: u32) {
+        self.render_window_missing(frame_count, output_channel_count);
+    }
+
+    #[wasm_bindgen(js_name = renderSurface)]
+    pub fn wasm_render_surface(&mut self, frame_count: u32, output_channel_count: u32) {
+        self.render_surface(frame_count, output_channel_count);
+    }
+
+    #[wasm_bindgen(getter, js_name = outputPtr)]
+    pub fn wasm_output_ptr(&self) -> *const f32 {
+        self.output_ptr()
+    }
+
+    #[wasm_bindgen(getter, js_name = outputLen)]
+    pub fn wasm_output_len(&self) -> usize {
+        self.output_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = position)]
+    pub fn wasm_position(&self) -> f64 {
+        self.position()
+    }
+
+    #[wasm_bindgen(getter, js_name = effectiveRate)]
+    pub fn wasm_effective_rate(&self) -> f64 {
+        self.effective_rate()
+    }
+
+    #[wasm_bindgen(js_name = takeWindowRequest)]
+    pub fn wasm_take_window_request(&mut self) -> f64 {
+        self.take_window_request()
+    }
+
+    #[wasm_bindgen(js_name = takeEnded)]
+    pub fn wasm_take_ended(&mut self) -> bool {
+        self.take_ended()
+    }
+
+    /// Decoded needle-surface asset PCM (original `assets/audio/needle-surface.opus`),
+    /// provided by the host off the real-time thread.
+    #[wasm_bindgen(js_name = setSurfaceAsset)]
+    pub fn wasm_set_surface_asset(
+        &mut self,
+        channels: Array,
+        sample_rate: f64,
+    ) -> Result<(), JsValue> {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Err(JsValue::from_str(
+                "surface asset sampleRate must be positive",
+            ));
+        }
+        let mut copied = Vec::with_capacity(channels.length() as usize);
+        for value in channels.iter() {
+            if !value.is_instance_of::<Float32Array>() {
+                return Err(JsValue::from_str(
+                    "surface asset channels must be Float32Array values",
+                ));
+            }
+            let typed = Float32Array::new(&value);
+            let mut samples = vec![0.0_f32; typed.length() as usize];
+            typed.copy_to(&mut samples);
+            copied.push(samples);
+        }
+        if copied.is_empty() || copied[0].is_empty() {
+            return Err(JsValue::from_str(
+                "surface asset requires at least one non-empty channel",
+            ));
+        }
+        self.surface_asset = Arc::new(copied);
+        self.surface_asset_rate = sample_rate;
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = setSurfaceGainMultiplier)]
+    pub fn wasm_set_surface_gain_multiplier(&mut self, multiplier: f64) {
+        self.set_surface_gain_multiplier(multiplier);
+    }
+
+    #[wasm_bindgen(js_name = startSurfaceRegion)]
+    pub fn wasm_start_surface_region(&mut self, region: u8, duration_seconds: f64) {
+        self.start_surface_region(region, duration_seconds);
+    }
+
+    #[wasm_bindgen(js_name = stopSurfaceRegion)]
+    pub fn wasm_stop_surface_region(&mut self) {
+        self.stop_surface_region();
+    }
+
+    #[wasm_bindgen(js_name = triggerNeedleDrop)]
+    pub fn wasm_trigger_needle_drop(&mut self) {
+        self.trigger_needle_drop();
+    }
+
+    #[wasm_bindgen(js_name = triggerNeedleLift)]
+    pub fn wasm_trigger_needle_lift(&mut self) {
+        self.trigger_needle_lift();
+    }
+}
+
 impl ScratchAcousticDsp {
     /// Creates the shared player for a native host.
     pub fn new_native(output_sample_rate: f64, config: AcousticConfig) -> Result<Self, String> {
-        if !output_sample_rate.is_finite() || output_sample_rate <= 0.0 {
-            return Err("output sample rate must be positive".to_owned());
-        }
-        if !config.max_rate.is_finite() || config.max_rate <= 0.0 {
-            return Err("maximum rate must be positive".to_owned());
-        }
-        if !valid_unit_interval(config.high_frequency_acceleration_limit) {
-            return Err("high-frequency acceleration limit must be between 0 and 1".to_owned());
-        }
-        if !valid_unit_interval(config.stylus_tracing_limit) {
-            return Err("stylus tracing limit must be between 0 and 1".to_owned());
-        }
-        if !valid_texture_scale(config.texture_scale) {
-            return Err("texture scale must be between 0 and 4".to_owned());
-        }
+        Self::validate_config(output_sample_rate, config).map_err(|error| error.to_owned())?;
         Ok(Self::new_internal(output_sample_rate, config))
     }
 
@@ -4065,13 +4625,28 @@ impl ScratchAcousticDsp {
         if len == 0 {
             return 0.0;
         }
-        let mut index = position.floor() as i64;
+        let base_f = position.floor();
+        let frac = position - base_f;
+        let index0 = base_f as i64;
         if looping {
-            index = index.rem_euclid(len as i64);
-        } else if index < 0 || index >= len as i64 {
+            let len_i = len as i64;
+            let i0 = index0.rem_euclid(len_i) as usize;
+            let i1 = (index0 + 1).rem_euclid(len_i) as usize;
+            let s0 = f64::from(channel[i0]);
+            let s1 = f64::from(channel[i1]);
+            return s0 + (s1 - s0) * frac;
+        }
+        if index0 < 0 || index0 >= len as i64 {
             return 0.0;
         }
-        channel[index as usize] as f64
+        let i0 = index0 as usize;
+        let s0 = f64::from(channel[i0]);
+        let s1 = if i0 + 1 < len {
+            f64::from(channel[i0 + 1])
+        } else {
+            0.0
+        };
+        s0 + (s1 - s0) * frac
     }
 
     // Original bed gain automation: setValue(0.0001) → linearRamp(gain, +80 ms) →
@@ -4107,8 +4682,9 @@ impl ScratchAcousticDsp {
         }
     }
 
-    // Original thump: sine 130 Hz exponentialRamp→ 52 Hz @70 ms; gain 0.0001
-    // exponentialRamp→ gain @6 ms exponentialRamp→ 0.0001 @95 ms; stops at 100 ms.
+    // Multi-mode stylus/tonearm landing transient: damped 130 Hz → 52 Hz
+    // cartridge body sweep, ~12 Hz tonearm-cartridge compliance sub-thud,
+    // and ~360 Hz fast-decaying diamond-on-vinyl impact click.
     fn thump_value(thump: &mut NeedleThump, dt: f64) -> Option<f64> {
         let t = thump.elapsed_seconds;
         if t >= 0.1 {
@@ -4126,7 +4702,12 @@ impl ScratchAcousticDsp {
         } else {
             SURFACE_ENV_FLOOR
         };
-        let value = (thump.phase * std::f64::consts::TAU).sin() * envelope;
+        let body = (thump.phase * std::f64::consts::TAU).sin() * 0.78;
+        let arm_sub =
+            (t * 12.0 * std::f64::consts::TAU).sin() * (-t / 0.045).exp() * 0.14;
+        let tip_click =
+            (t * 360.0 * std::f64::consts::TAU).sin() * (-t / 0.010).exp() * 0.08;
+        let value = (body + arm_sub + tip_click) * envelope;
         thump.phase += frequency * dt;
         thump.elapsed_seconds += dt;
         Some(value)
@@ -4151,6 +4732,14 @@ impl ScratchAcousticDsp {
     }
 
     fn apply_crossfader_trace(&mut self, frame_count: usize, output_channel_count: usize) {
+        if self.scratch_gate.preset() == ScratchPreset::Baby
+            && self.manual_fader_gain == 1.0
+            && self.momentary_crossfader_mix == 0.0
+            && self.momentary_crossfader_mix_target == 0.0
+        {
+            self.audible_crossfader_gain = 1.0;
+            return;
+        }
         let dt = 1.0 / self.output_sample_rate;
         let alpha = if dt.is_finite() && dt > 0.0 {
             1.0 - (-dt / MOMENTARY_CROSSFADER_TRANSITION_SECONDS).exp()
@@ -4228,14 +4817,14 @@ impl ScratchAcousticDsp {
                     *sample = self.next_noise();
                 }
             }
-            if let Some(bed) = self.surface_bed.clone() {
+            if let Some(mut bed) = self.surface_bed.take() {
                 let elapsed_seconds = bed.elapsed_frames * dt;
                 let hold_deadwax_end =
                     bed.region == SURFACE_REGION_DEADWAX && elapsed_seconds >= bed.duration_seconds;
                 if bed.region != SURFACE_REGION_DEADWAX
                     && elapsed_seconds >= bed.duration_seconds + 0.02
                 {
-                    self.surface_bed = None;
+                    // Bed ended; leave `self.surface_bed` as None.
                 } else {
                     let envelope = if hold_deadwax_end {
                         bed.gain * 0.72
@@ -4248,15 +4837,12 @@ impl ScratchAcousticDsp {
                         } else {
                             self.surface_asset_sample(channel_index, bed.position, bed.looping)
                         };
-                        if let Some(active_bed) = self.surface_bed.as_mut() {
-                            per_channel[channel_index] +=
-                                active_bed.filters[channel_index].process(raw) * envelope;
-                        }
+                        per_channel[channel_index] +=
+                            bed.filters[channel_index].process(raw) * envelope;
                     }
-                    if let Some(active_bed) = self.surface_bed.as_mut() {
-                        active_bed.position += asset_step;
-                        active_bed.elapsed_frames += 1.0;
-                    }
+                    bed.position += asset_step;
+                    bed.elapsed_frames += 1.0;
+                    self.surface_bed = Some(bed);
                 }
             }
             if let Some(mut thump) = self.needle_thump.take() {
@@ -4267,10 +4853,10 @@ impl ScratchAcousticDsp {
                     self.needle_thump = Some(thump);
                 }
             }
-            if let Some(burst) = self.needle_burst.clone() {
+            if let Some(mut burst) = self.needle_burst.take() {
                 let elapsed_seconds = burst.elapsed_frames * dt;
                 if elapsed_seconds >= NEEDLE_DROP_BURST_SECONDS + 0.02 {
-                    self.needle_burst = None;
+                    // Burst ended; leave `self.needle_burst` as None.
                 } else {
                     let envelope = Self::burst_envelope(elapsed_seconds, burst.peak);
                     for channel_index in 0..output_channel_count.min(2) {
@@ -4279,15 +4865,12 @@ impl ScratchAcousticDsp {
                         } else {
                             self.surface_asset_sample(channel_index, burst.position, false)
                         };
-                        if let Some(active_burst) = self.needle_burst.as_mut() {
-                            per_channel[channel_index] +=
-                                active_burst.filters[channel_index].process(raw) * envelope;
-                        }
+                        per_channel[channel_index] +=
+                            burst.filters[channel_index].process(raw) * envelope;
                     }
-                    if let Some(active_burst) = self.needle_burst.as_mut() {
-                        active_burst.position += asset_step;
-                        active_burst.elapsed_frames += 1.0;
-                    }
+                    burst.position += asset_step;
+                    burst.elapsed_frames += 1.0;
+                    self.needle_burst = Some(burst);
                 }
             }
             for channel_index in 0..output_channel_count.min(2) {
@@ -4466,32 +5049,65 @@ impl ScratchAcousticDsp {
         (groove_grain * 0.72 + groove_bed * 0.22) * speed_weight
     }
 
-    fn compute_dust_fleck(&self, position: f64, abs_rate: f64) -> f64 {
+    /// 45°/45° stereo groove-wall micro-grain: combines shared lateral groove
+    /// bed with independent left/right wall texture for realistic stereo width.
+    fn compute_position_surface_noise_stereo(
+        &self,
+        position: f64,
+        abs_rate: f64,
+        channel_count: usize,
+    ) -> [f64; 2] {
+        let mono = self.compute_position_surface_noise(position, abs_rate);
+        if channel_count < 2 || mono == 0.0 {
+            return [mono, mono];
+        }
+        let speed_weight = (abs_rate / 2.4).clamp(0.14, 1.0);
+        let seed = self.pressing_seed as i32;
+        let right_grain = self.position_noise(position, 3.7, 0x0051_f15e ^ 0x5a3c_19e7 ^ seed);
+        let groove_bed = self.position_noise(position, 37.0, 0x002d_4a11 ^ seed);
+        let right_only = (right_grain * 0.72 + groove_bed * 0.22) * speed_weight;
+        // 55% shared lateral rumble + 45% independent wall texture keeps mono
+        // energy consistent while opening the groove floor in stereo.
+        let left = mono * 0.80 + right_only * 0.20;
+        let right = mono * 0.20 + right_only * 0.80;
+        [left, right]
+    }
+
+    /// Deterministic dust pops localized to a 45°/45° stereo groove wall.
+    fn compute_dust_fleck_stereo(
+        &self,
+        position: f64,
+        abs_rate: f64,
+        channel_count: usize,
+    ) -> [f64; 2] {
         if abs_rate <= 0.03 {
-            return 0.0;
+            return [0.0, 0.0];
         }
         let cell_frames = (self.source_sample_rate * 0.12).round().max(1.0);
         let cell = (position.max(0.0) / cell_frames).floor() as i64;
-        let chance =
-            (Self::hash_noise(cell, 0x006d_2b79 ^ self.pressing_seed as i32) + 1.0) * 0.5;
+        let seed = self.pressing_seed as i32;
+        let chance = (Self::hash_noise(cell, 0x006d_2b79 ^ seed) + 1.0) * 0.5;
         if chance < 0.996 {
-            return 0.0;
+            return [0.0, 0.0];
         }
-        let center = (cell as f64
-            + 0.5
-            + Self::hash_noise(cell, 0x004f_1bbc ^ self.pressing_seed as i32) * 0.28)
-            * cell_frames;
+        let center =
+            (cell as f64 + 0.5 + Self::hash_noise(cell, 0x004f_1bbc ^ seed) * 0.28) * cell_frames;
         let width = cell_frames * 0.028;
         let distance = (position - center).abs() / width.max(1.0);
         if distance >= 1.0 {
-            return 0.0;
+            return [0.0, 0.0];
         }
         let envelope = (1.0 - distance).powi(2);
         let speed_weight = (abs_rate / 1.4).clamp(0.12, 1.0);
-        Self::hash_noise(cell, 0x0073_c4d9 ^ self.pressing_seed as i32)
-            * envelope
-            * speed_weight
-            * DUST_FLECK_GAIN
+        let base =
+            Self::hash_noise(cell, 0x0073_c4d9 ^ seed) * envelope * speed_weight * DUST_FLECK_GAIN;
+        if channel_count < 2 {
+            return [base, base];
+        }
+        // Individual dust specs sit primarily on one 45° groove wall or bridge
+        // both, giving natural stereo localization while preserving mono sum.
+        let wall_pan = Self::hash_noise(cell, 0x0039_8a5d ^ seed) * 0.82;
+        [base * (1.0 - wall_pan), base * (1.0 + wall_pan)]
     }
 
     fn sample_channel(
@@ -4499,31 +5115,40 @@ impl ScratchAcousticDsp {
         channel_index: usize,
         position: f64,
         source_step: f64,
+        needs_derivatives: bool,
     ) -> Option<(f64, f64, f64)> {
         let channel = self.channels.get(channel_index)?;
         let local = position - self.window_start as f64;
         if local < 0.0 || local >= channel.len().saturating_sub(1) as f64 {
             return None;
         }
+        if !needs_derivatives {
+            let sample = if self.locked_groove_start < 0.0 {
+                adaptive_sample(channel, local, source_step)?
+            } else {
+                self.repaired_source_sample(channel_index, position, source_step)?
+            };
+            return Some((sample, 0.0, 0.0));
+        }
+        if self.locked_groove_start < 0.0 {
+            return adaptive_sample_with_derivatives(channel, local, source_step);
+        }
+        // Outside the 24-sample locked-groove seam bridge (plus a 2-sample
+        // stencil margin), the channel slice is unedited — use the single-pass
+        // fast path instead of five separate seam-checked evaluations.
+        let turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
+        let phase = (position - self.locked_groove_start).rem_euclid(turn);
+        let seam_margin = SEAM_REPAIR_SAMPLES as f64 * 0.5 + 2.0;
+        if phase >= seam_margin && phase <= turn - seam_margin {
+            return adaptive_sample_with_derivatives(channel, local, source_step);
+        }
         let index = local.floor() as usize;
         let t = local - index as f64;
         let global_index = self.window_start as f64 + index as f64;
-        let p0 = self.repaired_source_sample(
-            channel_index,
-            global_index - 1.0,
-            source_step,
-        )?;
-        let p1 = self.repaired_source_sample(channel_index, global_index, source_step)?;
-        let p2 = self.repaired_source_sample(
-            channel_index,
-            global_index + 1.0,
-            source_step,
-        )?;
-        let p3 = self.repaired_source_sample(
-            channel_index,
-            global_index + 2.0,
-            source_step,
-        )?;
+        let p0 = self.repaired_source_sample(channel_index, global_index - 1.0, 1.0)?;
+        let p1 = self.repaired_source_sample(channel_index, global_index, 1.0)?;
+        let p2 = self.repaired_source_sample(channel_index, global_index + 1.0, 1.0)?;
+        let p3 = self.repaired_source_sample(channel_index, global_index + 2.0, 1.0)?;
         let a = p2 - p0;
         let b = 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3;
         let c = 3.0 * (p1 - p2) + p3 - p0;
@@ -4619,7 +5244,24 @@ impl ScratchAcousticDsp {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn advance_deck_mechanics(&mut self, hand_rate: f64) -> f64 {
+        let dt = 1.0 / self.output_sample_rate;
+        let release_grip_decay = (-dt / HAND_RELEASE_SECONDS).exp();
+        let free_spin_growth = if self.free_spin_drive_per_second > 0.0 {
+            (self.free_spin_drive_per_second * dt).exp()
+        } else {
+            1.0
+        };
+        self.advance_deck_mechanics_with_factors(hand_rate, release_grip_decay, free_spin_growth)
+    }
+
+    fn advance_deck_mechanics_with_factors(
+        &mut self,
+        hand_rate: f64,
+        release_grip_decay: f64,
+        free_spin_growth: f64,
+    ) -> f64 {
         let before = self.deck_state.telemetry();
         if !self.hand_contact
             && self.motor_rate.abs() >= DEADZONE_RATE
@@ -4651,7 +5293,7 @@ impl ScratchAcousticDsp {
         // dropping its normal force in a single sample. The position servo
         // ends at release; only the fading friction remains.
         if !self.hand_contact && self.release_grip > 0.0 {
-            self.release_grip *= (-(1.0 / self.output_sample_rate) / HAND_RELEASE_SECONDS).exp();
+            self.release_grip *= release_grip_decay;
             if self.release_grip <= GRIP_CONTACT_EPSILON {
                 self.release_grip = 0.0;
             }
@@ -4679,9 +5321,7 @@ impl ScratchAcousticDsp {
             && self.motor_rate.abs() < DEADZONE_RATE
             && self.unpowered_throw_rate.abs() >= DEADZONE_RATE;
         if coasting_drive {
-            let growth =
-                (self.free_spin_drive_per_second / self.output_sample_rate).exp();
-            self.unpowered_throw_rate = (self.unpowered_throw_rate * growth)
+            self.unpowered_throw_rate = (self.unpowered_throw_rate * free_spin_growth)
                 .clamp(-self.config.max_rate, self.config.max_rate);
         }
         let motor_mode = if self.motor_rate.abs() >= DEADZONE_RATE {
@@ -4692,6 +5332,28 @@ impl ScratchAcousticDsp {
             MotorMode::Off
         } else {
             MotorMode::Brake
+        };
+        let stylus_torque_nm = if !hand_engaged
+            && !coasting_drive
+            && self.motor_rate.abs() < DEADZONE_RATE
+            && !self.needle_lifted
+            && self.config.acoustic_enabled
+            && before.record_rate.abs() > DEADZONE_RATE
+        {
+            let walked = if self.total_frames > 0 {
+                (self.position / self.total_frames as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let groove_radius_m = (SINGLE_OUTER_GROOVE_MM
+                + (SINGLE_INNER_GROOVE_MM - SINGLE_OUTER_GROOVE_MM) * walked)
+                * 1.0e-3;
+            let speed_envelope = smoothstep_unit(before.record_rate.abs() / 0.08);
+            // ~2.5 g tracking force * ~0.18 vinyl kinetic friction ≈ 0.0044 N tangential drag.
+            let drag_nm = 0.0044 * groove_radius_m * speed_envelope;
+            -before.record_rate.signum() * drag_nm
+        } else {
+            0.0
         };
         let normalized = NormalizedDeckControl {
             motor_mode,
@@ -4708,7 +5370,7 @@ impl ScratchAcousticDsp {
             } else {
                 self.release_grip
             },
-            stylus_torque_nm: 0.0,
+            stylus_torque_nm,
         };
         let control = DeckMechanicalControl::from_normalized(self.deck_state.config(), normalized);
         let mut telemetry = match self
@@ -4951,11 +5613,11 @@ fn valid_texture_scale(value: f64) -> bool {
 }
 
 /// One per-component surface gain, checked and returned for the setter.
-fn valid_surface_gain(value: f64) -> Result<f64, JsValue> {
+fn valid_surface_gain(value: f64) -> Result<f64, &'static str> {
     if valid_texture_scale(value) {
         Ok(value)
     } else {
-        Err(JsValue::from_str("surface gains must be between 0 and 4"))
+        Err("surface gains must be between 0 and 4")
     }
 }
 
@@ -5655,9 +6317,26 @@ mod tests {
         assert_eq!(summary["haloBins"], 2_048);
         assert_eq!(summary["polarBins"], 131_072);
         assert_eq!(summary["grooveBucketFrames"], WEAR_BUCKET_FRAMES);
-        // 1 MiB of samples, 1 MiB of write tags, 8 KiB of wear bins.
-        assert_eq!(summary["vfxBytes"], 2 * 1_048_576 + 2_048 * 4);
+        // Both polar memory and halo wear are lazy: scene 0 allocates 0 VFX bytes.
+        assert_eq!(summary["vfxBytes"], 0);
         assert_eq!(summary["polarFill"], 0.0);
+
+        // Selecting WORN HALO allocates the 8 KiB halo wear bins.
+        dsp.set_vinyl_vfx(crate::VINYL_VFX_WORN_HALO, 1.0).unwrap();
+        let halo_summary: serde_json::Value =
+            serde_json::from_str(&dsp.wear_summary()).expect("summary is not JSON");
+        assert_eq!(halo_summary["vfxBytes"], 2_048 * 4);
+
+        // Selecting a polar scene allocates 1 MiB of stereo samples + 512 KiB of i32 turn tags.
+        dsp.set_vinyl_vfx(crate::VINYL_VFX_ADJACENT_GHOST, 1.0)
+            .unwrap();
+        let polar_summary: serde_json::Value =
+            serde_json::from_str(&dsp.wear_summary()).expect("summary is not JSON");
+        assert_eq!(
+            polar_summary["vfxBytes"],
+            1_048_576 + 524_288 + 2_048 * 4
+        );
+        assert_eq!(polar_summary["polarFill"], 0.0);
     }
 
     #[test]
@@ -7768,6 +8447,115 @@ mod tests {
     }
 
     #[test]
+    fn surface_asset_interpolates_fractional_positions() {
+        let mut dsp = simulation_dsp();
+        dsp.surface_asset = Arc::new(vec![vec![0.0_f32, 1.0, 0.0, -1.0]]);
+        let mid = dsp.surface_asset_sample(0, 0.25, false);
+        assert!((mid - 0.25).abs() < 1.0e-6, "got {mid}");
+        let wrap = dsp.surface_asset_sample(0, 3.5, true);
+        assert!((wrap - (-0.5)).abs() < 1.0e-6, "got {wrap}");
+    }
+
+    #[test]
+    fn stereo_groove_wall_noise_and_dust_localize_across_channels() {
+        let mut dsp = simulation_dsp();
+        dsp.set_pressing_seed(0x1234_5678);
+        let grain = dsp.compute_position_surface_noise_stereo(12_345.0, 1.0, 2);
+        assert!(
+            (grain[0] - grain[1]).abs() > 1.0e-6,
+            "stereo groove grain should differ between L and R walls"
+        );
+        assert_eq!(
+            grain,
+            dsp.compute_position_surface_noise_stereo(12_345.0, 1.0, 2)
+        );
+        // Find a deterministic dust cell and verify L/R wall pan is non-identical.
+        let cell_frames = (dsp.source_sample_rate * 0.12).round().max(1.0);
+        let mut found_stereo_dust = false;
+        for cell in 0..2_000 {
+            let pos = (cell as f64 + 0.5) * cell_frames;
+            let dust = dsp.compute_dust_fleck_stereo(pos, 1.0, 2);
+            if dust[0].abs() + dust[1].abs() > 1.0e-9 && (dust[0] - dust[1]).abs() > 1.0e-9 {
+                found_stereo_dust = true;
+                break;
+            }
+        }
+        assert!(found_stereo_dust, "expected localized stereo dust fleck");
+    }
+
+    #[test]
+    fn inner_groove_tracing_attenuates_more_than_outer_groove() {
+        let total = 96_000usize;
+        let tone: Vec<f32> = (0..total)
+            .map(|i| (i as f64 * std::f64::consts::TAU * 6_000.0 / 48_000.0).sin() as f32 * 0.85)
+            .collect();
+        let measure_rms = |start_frame: f64| {
+            let mut dsp = ScratchAcousticDsp::new_native(48_000.0, AcousticConfig::default()).unwrap();
+            dsp.set_effects(true, false);
+            dsp.set_stylus_tracing_limit(0.85).unwrap();
+            dsp.replace_window_owned_native(vec![tone.clone()], 48_000.0, Some(start_frame))
+                .unwrap();
+            dsp.start();
+            dsp.set_transport(false, 2.0, 0.0, 0.0);
+            seed_deck_rates(&mut dsp, 2.0, 2.0, 0.0);
+            dsp.render(1_024, 1);
+            let sum_sq: f64 = dsp.rendered_samples()[256..]
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum();
+            (sum_sq / 768.0).sqrt()
+        };
+        let outer_rms = measure_rms(4_000.0);
+        let inner_rms = measure_rms(84_000.0);
+        assert!(
+            inner_rms < outer_rms * 0.96,
+            "inner groove tracing ({inner_rms}) should attenuate more than outer groove ({outer_rms})"
+        );
+    }
+
+    #[test]
+    fn scratch_pivot_reversal_excites_cantilever_contact_impulse() {
+        let mut dsp = simulation_dsp();
+        dsp.set_effects(true, true);
+        dsp.start();
+        dsp.set_transport(true, 0.0, 1.5, 1.0);
+        seed_deck_rates(&mut dsp, 0.0, 1.5, 0.0);
+        dsp.last_effective_rate = 1.5;
+        dsp.contact_impulse = 0.0;
+        dsp.set_motion(dsp.position - 512.0, -1.5, 0.0);
+        let mut peak_impulse = 0.0_f64;
+        for _ in 0..16 {
+            dsp.render(64, 2);
+            peak_impulse = peak_impulse.max(dsp.contact_impulse);
+        }
+        assert!(
+            peak_impulse > 0.04,
+            "pivot reversal should excite tactile contact_impulse, got peak {peak_impulse}"
+        );
+    }
+
+    #[test]
+    fn stylus_tracking_drag_slows_unpowered_coast_when_needle_is_down() {
+        let coast_final_rate = |needle_lifted: bool| {
+            let mut dsp = simulation_dsp();
+            dsp.set_effects(true, false);
+            dsp.set_needle_lifted(needle_lifted);
+            dsp.start();
+            dsp.set_transport(false, 0.0, 0.0, 0.0);
+            dsp.unpowered_throw_rate = 1.5;
+            seed_deck_rates(&mut dsp, 1.5, 1.5, 0.0);
+            dsp.render(24_000, 1);
+            dsp.effective_rate()
+        };
+        let rate_down = coast_final_rate(false);
+        let rate_lifted = coast_final_rate(true);
+        assert!(
+            rate_down < rate_lifted,
+            "needle-down coast ({rate_down}) should decelerate slightly faster than lifted ({rate_lifted})"
+        );
+    }
+
+    #[test]
     fn deterministic_hash_noise_is_stable() {
         assert_eq!(
             ScratchAcousticDsp::hash_noise(42, 7),
@@ -8011,16 +8799,47 @@ fn endpoint_slope(ha: f64, hb: Option<f64>, da: f64, db: Option<f64>) -> f64 {
     slope
 }
 
-#[wasm_bindgen]
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct StylusCalibration {
     total_samples: f64,
     interpolant: Option<MonotoneInterpolant>,
 }
 
+impl StylusCalibration {
+    pub fn has_gaps(&self) -> bool {
+        self.interpolant.is_some()
+    }
+
+    pub fn total_samples(&self) -> f64 {
+        self.total_samples
+    }
+
+    pub fn sample_to_groove(&self, sample: f64) -> f64 {
+        let sample = sample.clamp(0.0, self.total_samples);
+        self.interpolant
+            .as_ref()
+            .map(|interpolant| interpolant.evaluate(sample).clamp(0.0, 1.0))
+            .unwrap_or_else(|| (sample / self.total_samples).clamp(0.0, 1.0))
+    }
+
+    pub fn groove_to_sample(&self, groove: f64) -> f64 {
+        let groove = groove.clamp(0.0, 1.0);
+        self.interpolant
+            .as_ref()
+            .map(|interpolant| {
+                interpolant
+                    .evaluate_inverse(groove)
+                    .clamp(0.0, self.total_samples)
+            })
+            .unwrap_or(groove * self.total_samples)
+    }
+}
+
+#[cfg(feature = "wasm")]
 #[wasm_bindgen]
 impl StylusCalibration {
     #[wasm_bindgen(constructor)]
-    pub fn new(total_samples: f64, anchors: JsValue) -> Result<StylusCalibration, JsValue> {
+    pub fn wasm_new(total_samples: f64, anchors: JsValue) -> Result<StylusCalibration, JsValue> {
         if !total_samples.is_finite() || total_samples <= 0.0 {
             return Err(JsValue::from_str("totalSamples must be positive"));
         }
@@ -8045,42 +8864,30 @@ impl StylusCalibration {
     }
 
     #[wasm_bindgen(js_name = fromProgrammeMap)]
-    pub fn from_programme_map(programme: JsValue) -> Result<StylusCalibration, JsValue> {
+    pub fn wasm_from_programme_map(programme: JsValue) -> Result<StylusCalibration, JsValue> {
         let programme: ProgrammeCalibrationMap = serde_wasm_bindgen::from_value(programme)
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         Self::try_from_programme_map(programme).map_err(|error| JsValue::from_str(&error))
     }
 
     #[wasm_bindgen(getter, js_name = hasGaps)]
-    pub fn has_gaps(&self) -> bool {
-        self.interpolant.is_some()
+    pub fn wasm_has_gaps(&self) -> bool {
+        self.has_gaps()
     }
 
     #[wasm_bindgen(getter, js_name = totalSamples)]
-    pub fn total_samples(&self) -> f64 {
-        self.total_samples
+    pub fn wasm_total_samples(&self) -> f64 {
+        self.total_samples()
     }
 
     #[wasm_bindgen(js_name = sampleToGroove)]
-    pub fn sample_to_groove(&self, sample: f64) -> f64 {
-        let sample = sample.clamp(0.0, self.total_samples);
-        self.interpolant
-            .as_ref()
-            .map(|interpolant| interpolant.evaluate(sample).clamp(0.0, 1.0))
-            .unwrap_or_else(|| (sample / self.total_samples).clamp(0.0, 1.0))
+    pub fn wasm_sample_to_groove(&self, sample: f64) -> f64 {
+        self.sample_to_groove(sample)
     }
 
     #[wasm_bindgen(js_name = grooveToSample)]
-    pub fn groove_to_sample(&self, groove: f64) -> f64 {
-        let groove = groove.clamp(0.0, 1.0);
-        self.interpolant
-            .as_ref()
-            .map(|interpolant| {
-                interpolant
-                    .evaluate_inverse(groove)
-                    .clamp(0.0, self.total_samples)
-            })
-            .unwrap_or(groove * self.total_samples)
+    pub fn wasm_groove_to_sample(&self, groove: f64) -> f64 {
+        self.groove_to_sample(groove)
     }
 }
 
@@ -8242,6 +9049,7 @@ pub struct ScratchWindowPlan {
     pub needs_update: bool,
 }
 
+#[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub struct ScratchSimulation {
     config: ScratchConfig,
@@ -8255,6 +9063,7 @@ pub struct ScratchSimulation {
     rotation_degrees: f64,
 }
 
+#[cfg(feature = "wasm")]
 #[wasm_bindgen]
 impl ScratchSimulation {
     #[wasm_bindgen(constructor)]
@@ -8391,6 +9200,7 @@ impl ScratchSimulation {
     }
 }
 
+#[cfg(feature = "wasm")]
 fn validate_scratch_config(config: ScratchConfig) -> Result<(), String> {
     if !config.max_playback_rate.is_finite() || config.max_playback_rate <= 0.0 {
         return Err("maxPlaybackRate must be positive".to_owned());
@@ -8413,6 +9223,7 @@ fn validate_scratch_config(config: ScratchConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "wasm")]
 fn validate_motion_inputs(
     angle_radians: f64,
     time_ms: f64,
@@ -8434,6 +9245,7 @@ fn validate_motion_inputs(
     Ok(())
 }
 
+#[cfg(feature = "wasm")]
 fn normalize_angle_delta(delta: f64) -> f64 {
     let mut normalized = delta;
     while normalized > std::f64::consts::PI {
@@ -8445,6 +9257,7 @@ fn normalize_angle_delta(delta: f64) -> f64 {
     normalized
 }
 
+#[cfg(any(feature = "wasm", test))]
 fn map_physical_playback_rate(playback_rate: f64, config: ScratchConfig) -> f64 {
     if !playback_rate.is_finite() || playback_rate.abs() < config.deadzone_rate {
         return 0.0;

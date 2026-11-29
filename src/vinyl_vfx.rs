@@ -82,6 +82,7 @@ pub(crate) fn three_needle_spacing(amount: f64) -> f64 {
 }
 
 /// The inverse: the amount that lands a spacing, on a rung or between two.
+#[cfg(test)]
 pub(crate) fn three_needle_amount(spacing: f64) -> f64 {
     let count = THREE_NEEDLE_SPACINGS.len();
     let spacing = if spacing.is_finite() { spacing } else { THREE_NEEDLE_SPACINGS[4] };
@@ -208,16 +209,178 @@ const NULL_POINT_INNER: f64 = 0.93;
 /// The tangency error at its worst — the outer edge — brought to one.
 const NULL_POINT_ERROR_SCALE: f64 = 3.6;
 
-const POLAR_BINS: usize = 1 << 17;
+const POLAR_BIN_SHIFT: u32 = 17;
+const POLAR_BINS: usize = 1 << POLAR_BIN_SHIFT;
+const POLAR_BIN_MASK: usize = POLAR_BINS - 1;
+const POLAR_UNWRITTEN_TURN: i32 = i32::MIN;
 const WEAR_BINS: usize = 2_048;
 /// How long one groove position takes to wear through, at full amount and
 /// under a stylus that keeps returning to it.
 const WEAR_FULL_SECONDS: f64 = 20.0;
-/// A bin tag may differ from the requested time by a couple of bins of
-/// rounding before the content is someone else's revolution.
-const POLAR_TAG_TOLERANCE: f64 = 2.5 / POLAR_BINS as f64;
 const CONSTELLATION_SECTORS: u32 = 12;
 const CONSTELLATION_DEFAULT_PATTERN: u32 = 0b1011_0100_1101;
+
+/// One revolution of stereo polar memory, allocated lazily when a polar scene
+/// (Adjacent Ghost, Three Needles, Split Walls, or Overcut) is activated.
+///
+/// Each bin stores its stereo sample (`[f32; 2]`) and the exact signed
+/// revolution index (`i32`, `POLAR_UNWRITTEN_TURN` when empty), cutting tag
+/// storage in half compared to `f64` timestamps while remaining exact across
+/// ±2^31 revolutions.
+pub struct VinylVfxPolarMemory {
+    samples: Vec<[f32; 2]>,
+    written: Vec<i32>,
+    filled: usize,
+}
+
+impl VinylVfxPolarMemory {
+    pub fn new() -> Self {
+        Self {
+            samples: vec![[0.0; 2]; POLAR_BINS],
+            written: vec![POLAR_UNWRITTEN_TURN; POLAR_BINS],
+            filled: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.samples.fill([0.0; 2]);
+        self.written.fill(POLAR_UNWRITTEN_TURN);
+        self.filled = 0;
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.samples.len() * std::mem::size_of::<[f32; 2]>()
+            + self.written.len() * std::mem::size_of::<i32>()
+    }
+}
+
+impl Default for VinylVfxPolarMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for VinylVfxPolarMemory {
+    fn clone(&self) -> Self {
+        Self {
+            samples: self.samples.clone(),
+            written: self.written.clone(),
+            filled: self.filled,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.samples.clone_from(&source.samples);
+        self.written.clone_from(&source.written);
+        self.filled = source.filled;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VfxBlockCoeffs {
+    sample_rate: f64,
+    inv_frame_span: f64,
+    inv_total_frames: f64,
+    start_turns: f64,
+    delta_turns: f64,
+    start_position: f64,
+    delta_position: f64,
+    direction: f64,
+    needs_polar: bool,
+    three_needle_spacing: f64,
+    constellation_pattern: u32,
+    constellation_alpha: f64,
+    pinch_swing_alpha: f64,
+    pinch_floor_alpha: f64,
+    null_dc_alpha: f64,
+    overcut_alpha: f64,
+    overcut_floor_alpha: f64,
+    elliptical_corner: f64,
+    elliptical_attack: f64,
+    elliptical_release: f64,
+}
+
+impl VfxBlockCoeffs {
+    fn new(scene: u32, amount: f64, frame_count: usize, context: VinylVfxContext) -> Self {
+        let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
+        let start_turns = finite_or(context.start_turns, 0.0);
+        let end_turns = finite_or(context.end_turns, start_turns);
+        let start_position = finite_or(context.start_position, 0.0);
+        let end_position = finite_or(context.end_position, start_position);
+        let delta_turns = end_turns - start_turns;
+        let uses_elliptical = matches!(scene, VINYL_VFX_PINCH | VINYL_VFX_OVERCUT);
+        Self {
+            sample_rate,
+            inv_frame_span: if frame_count > 1 {
+                1.0 / (frame_count - 1) as f64
+            } else {
+                0.0
+            },
+            inv_total_frames: 1.0 / context.total_frames.max(1) as f64,
+            start_turns,
+            delta_turns,
+            start_position,
+            delta_position: end_position - start_position,
+            direction: if delta_turns < 0.0 { -1.0 } else { 1.0 },
+            needs_polar: VinylVfxProcessor::needs_polar_memory(scene),
+            three_needle_spacing: if scene == VINYL_VFX_THREE_NEEDLES {
+                three_needle_spacing(amount)
+            } else {
+                0.0
+            },
+            constellation_pattern: if scene == VINYL_VFX_CUT_CONSTELLATION {
+                constellation_pattern(context.pressing_seed)
+            } else {
+                0
+            },
+            constellation_alpha: if scene == VINYL_VFX_CUT_CONSTELLATION {
+                1.0 - (-1.0 / (sample_rate * 0.0018)).exp()
+            } else {
+                0.0
+            },
+            pinch_swing_alpha: if scene == VINYL_VFX_PINCH {
+                1.0 - (-TAU * PINCH_SWING_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+            pinch_floor_alpha: if scene == VINYL_VFX_PINCH {
+                1.0 - (-TAU * PINCH_RIDE_FLOOR_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+            null_dc_alpha: if scene == VINYL_VFX_NULL_POINTS {
+                1.0 - (-TAU * 18.0 / sample_rate).exp()
+            } else {
+                0.0
+            },
+            overcut_alpha: if scene == VINYL_VFX_OVERCUT {
+                1.0 - (-TAU * 7_000.0 / sample_rate).exp()
+            } else {
+                0.0
+            },
+            overcut_floor_alpha: if scene == VINYL_VFX_OVERCUT {
+                1.0 - (-TAU * OVERCUT_FLOOR_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+            elliptical_corner: if uses_elliptical {
+                1.0 - (-TAU * ELLIPTICAL_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+            elliptical_attack: if uses_elliptical {
+                1.0 - (-TAU * ELLIPTICAL_ATTACK_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+            elliptical_release: if uses_elliptical {
+                1.0 - (-TAU * ELLIPTICAL_RELEASE_HZ / sample_rate).exp()
+            } else {
+                0.0
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct VinylVfxContext {
@@ -254,16 +417,10 @@ impl Default for VinylVfxContext {
 /// `Clone` is for the replay snapshot: a replay is a transaction on the live
 /// deck, and the revolution memory and the halo it leaves behind belong to
 /// the record that was playing, not to the take that was replayed.
-#[derive(Clone)]
 pub struct VinylVfxProcessor {
     scene: u32,
     amount: f64,
-    polar_samples: Vec<[f32; 2]>,
-    polar_written: Vec<f64>,
-    /// How many polar bins hold audio from this record. Counted as it is
-    /// written rather than walked when asked: the Vfx row reports fill on
-    /// every publish, and the buffer is 131,072 bins wide.
-    polar_filled: usize,
+    polar: Option<Box<VinylVfxPolarMemory>>,
     last_write: Option<(f64, [f32; 2])>,
     wear: Vec<f32>,
     lowpass: [f64; 2],
@@ -277,6 +434,38 @@ pub struct VinylVfxProcessor {
     gate_gain: f64,
 }
 
+impl Clone for VinylVfxProcessor {
+    fn clone(&self) -> Self {
+        Self {
+            scene: self.scene,
+            amount: self.amount,
+            polar: self.polar.clone(),
+            last_write: self.last_write,
+            wear: self.wear.clone(),
+            lowpass: self.lowpass,
+            highpass: self.highpass,
+            elliptical: self.elliptical,
+            gate_gain: self.gate_gain,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.scene = source.scene;
+        self.amount = source.amount;
+        match (&mut self.polar, &source.polar) {
+            (Some(dst), Some(src)) => dst.clone_from(src),
+            (dst, Some(src)) => *dst = Some(src.clone()),
+            (dst, None) => *dst = None,
+        }
+        self.last_write = source.last_write;
+        self.wear.clone_from(&source.wear);
+        self.lowpass = source.lowpass;
+        self.highpass = source.highpass;
+        self.elliptical = source.elliptical;
+        self.gate_gain = source.gate_gain;
+    }
+}
+
 /// Two million bins are not a debug line. The scene, the amount and how
 /// much of each buffer is holding something are.
 impl std::fmt::Debug for VinylVfxProcessor {
@@ -285,7 +474,7 @@ impl std::fmt::Debug for VinylVfxProcessor {
             .debug_struct("VinylVfxProcessor")
             .field("scene", &self.scene)
             .field("amount", &self.amount)
-            .field("polar_filled", &self.polar_filled)
+            .field("polar_filled", &self.polar.as_ref().map_or(0, |p| p.filled))
             .field("wear_level", &self.wear_level())
             .finish_non_exhaustive()
     }
@@ -302,11 +491,9 @@ impl VinylVfxProcessor {
         Self {
             scene: VINYL_VFX_NONE,
             amount: 1.0,
-            polar_samples: vec![[0.0; 2]; POLAR_BINS],
-            polar_written: vec![f64::NEG_INFINITY; POLAR_BINS],
-            polar_filled: 0,
+            polar: None,
             last_write: None,
-            wear: vec![0.0; WEAR_BINS],
+            wear: Vec::new(),
             lowpass: [0.0; 2],
             highpass: [0.0; 3],
             elliptical: [0.0; 4],
@@ -314,9 +501,38 @@ impl VinylVfxProcessor {
         }
     }
 
+    /// True for scenes that read back from the revolution polar buffer.
+    pub const fn needs_polar_memory(scene: u32) -> bool {
+        matches!(
+            scene,
+            VINYL_VFX_ADJACENT_GHOST
+                | VINYL_VFX_THREE_NEEDLES
+                | VINYL_VFX_SPLIT_WALLS
+                | VINYL_VFX_OVERCUT
+        )
+    }
+
+    pub fn has_polar_memory(&self) -> bool {
+        self.polar.is_some()
+    }
+
+    /// Installs a pre-allocated polar buffer off-RT so selecting a polar scene
+    /// inside an audio callback never allocates.
+    pub fn install_polar_memory(&mut self, memory: Box<VinylVfxPolarMemory>) {
+        if self.polar.is_none() {
+            self.polar = Some(memory);
+        }
+    }
+
     pub fn set_scene(&mut self, scene: u32, amount: f64) {
         let scene = scene.min(VINYL_VFX_MAX_SCENE);
         let amount = finite_or(amount, 1.0).clamp(0.0, 1.0);
+        if Self::needs_polar_memory(scene) && self.polar.is_none() {
+            self.polar = Some(Box::new(VinylVfxPolarMemory::new()));
+        }
+        if scene == VINYL_VFX_WORN_HALO && self.wear.is_empty() {
+            self.wear.resize(WEAR_BINS, 0.0);
+        }
         if self.scene != scene {
             self.scene = scene;
             self.reset_transient_state();
@@ -333,9 +549,9 @@ impl VinylVfxProcessor {
     }
 
     pub fn reset_transient_state(&mut self) {
-        self.polar_samples.fill([0.0; 2]);
-        self.polar_written.fill(f64::NEG_INFINITY);
-        self.polar_filled = 0;
+        if let Some(polar) = self.polar.as_mut() {
+            polar.reset();
+        }
         self.last_write = None;
         self.lowpass = [0.0; 2];
         self.highpass = [0.0; 3];
@@ -369,6 +585,13 @@ impl VinylVfxProcessor {
     /// Restores a halo. Shorter maps leave the rest of the turn mint;
     /// longer ones are cut to the bins there are.
     pub fn restore_halo_wear(&mut self, map: &[f32]) {
+        if map.is_empty() || !map.iter().any(|value| value.is_finite() && *value > 0.0) {
+            self.wear.fill(0.0);
+            return;
+        }
+        if self.wear.len() != WEAR_BINS {
+            self.wear.resize(WEAR_BINS, 0.0);
+        }
         self.wear.fill(0.0);
         for (slot, value) in self.wear.iter_mut().zip(map.iter()) {
             *slot = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
@@ -394,15 +617,15 @@ impl VinylVfxProcessor {
 
     /// How much of the revolution memory holds this record, 0..=1.
     pub fn polar_fill_ratio(&self) -> f64 {
-        self.polar_filled as f64 / POLAR_BINS as f64
+        let filled = self.polar.as_ref().map_or(0, |polar| polar.filled);
+        filled as f64 / POLAR_BINS as f64
     }
 
     /// What this processor is holding, in bytes. Reported rather than
     /// assumed: the Vfx row shows the real cost of the memory a scene reads
     /// back from, and the buffers are the largest thing on a deck.
     pub fn memory_bytes(&self) -> usize {
-        self.polar_samples.len() * std::mem::size_of::<[f32; 2]>()
-            + self.polar_written.len() * std::mem::size_of::<f64>()
+        self.polar.as_ref().map_or(0, |polar| polar.memory_bytes())
             + self.wear.len() * std::mem::size_of::<f32>()
     }
 
@@ -430,13 +653,14 @@ impl VinylVfxProcessor {
         if frame_count == 0 {
             return;
         }
+        let coeffs = VfxBlockCoeffs::new(self.scene, self.amount, frame_count, context);
         for frame_index in 0..frame_count {
             let offset = frame_index * channel_count;
             let mut frame = [samples[offset], samples[offset]];
             if channel_count == 2 {
                 frame[1] = samples[offset + 1];
             }
-            self.process_frame(&mut frame, channel_count, frame_index, frame_count, context);
+            self.process_frame(&mut frame, channel_count, frame_index, context, &coeffs);
             samples[offset] = frame[0];
             if channel_count == 2 {
                 samples[offset + 1] = frame[1];
@@ -454,9 +678,13 @@ impl VinylVfxProcessor {
             return;
         }
         let frame_count = left.len().min(right.len());
+        if frame_count == 0 {
+            return;
+        }
+        let coeffs = VfxBlockCoeffs::new(self.scene, self.amount, frame_count, context);
         for frame_index in 0..frame_count {
             let mut frame = [left[frame_index], right[frame_index]];
-            self.process_frame(&mut frame, 2, frame_index, frame_count, context);
+            self.process_frame(&mut frame, 2, frame_index, context, &coeffs);
             left[frame_index] = frame[0];
             right[frame_index] = frame[1];
         }
@@ -464,10 +692,10 @@ impl VinylVfxProcessor {
 
     /// Takes the low end toward the middle when the sides ask for more than a
     /// groove will hold. See `ELLIPTICAL_HZ`.
-    fn bass_to_middle(&mut self, frame: &mut [f32; 2], sample_rate: f64) {
+    fn bass_to_middle(&mut self, frame: &mut [f32; 2], coeffs: &VfxBlockCoeffs) {
         let mid = (f64::from(frame[0]) + f64::from(frame[1])) * 0.5;
         let side = (f64::from(frame[0]) - f64::from(frame[1])) * 0.5;
-        let corner = 1.0 - (-TAU * ELLIPTICAL_HZ / sample_rate).exp();
+        let corner = coeffs.elliptical_corner;
         self.elliptical[0] += (side - self.elliptical[0]) * corner;
         self.elliptical[1] += (mid - self.elliptical[1]) * corner;
         let side_low = self.elliptical[0];
@@ -475,8 +703,8 @@ impl VinylVfxProcessor {
 
         // The envelope rises quickly and falls slowly, so the circuit answers
         // a bass note as it arrives and does not chatter between them.
-        let attack = 1.0 - (-TAU * ELLIPTICAL_ATTACK_HZ / sample_rate).exp();
-        let release = 1.0 - (-TAU * ELLIPTICAL_RELEASE_HZ / sample_rate).exp();
+        let attack = coeffs.elliptical_attack;
+        let release = coeffs.elliptical_release;
         for (slot, level) in [(2usize, side_low.abs()), (3usize, mid_low.abs())] {
             let rate = if level > self.elliptical[slot] { attack } else { release };
             self.elliptical[slot] += (level - self.elliptical[slot]) * rate;
@@ -501,20 +729,14 @@ impl VinylVfxProcessor {
         frame: &mut [f32; 2],
         channel_count: usize,
         frame_index: usize,
-        frame_count: usize,
         context: VinylVfxContext,
+        coeffs: &VfxBlockCoeffs,
     ) {
-        let progress = if frame_count > 1 {
-            frame_index as f64 / (frame_count - 1) as f64
-        } else {
-            0.0
-        };
-        let turns = interpolate(context.start_turns, context.end_turns, progress);
-        let position = interpolate(context.start_position, context.end_position, progress);
-        let total_frames = context.total_frames.max(1) as f64;
-        let radius = (position / total_frames).clamp(0.0, 1.0);
-        let signed_motion = context.end_turns - context.start_turns;
-        let direction = if signed_motion < 0.0 { -1.0 } else { 1.0 };
+        let progress = frame_index as f64 * coeffs.inv_frame_span;
+        let turns = coeffs.start_turns + coeffs.delta_turns * progress;
+        let position = coeffs.start_position + coeffs.delta_position * progress;
+        let radius = (position * coeffs.inv_total_frames).clamp(0.0, 1.0);
+        let direction = coeffs.direction;
         let dry = *frame;
 
         match self.scene {
@@ -537,7 +759,7 @@ impl VinylVfxProcessor {
             VINYL_VFX_THREE_NEEDLES => {
                 // SPREAD moves the heads, not their level: a needle that is
                 // merely quieter is the same needle in the same wrong place.
-                let spacing = three_needle_spacing(self.amount);
+                let spacing = coeffs.three_needle_spacing;
                 let second = self.read_polar(turns - direction * spacing, channel_count);
                 let third = self.read_polar(turns - direction * spacing * 2.0, channel_count);
                 let level = 0.52;
@@ -551,21 +773,17 @@ impl VinylVfxProcessor {
                 let phase = turns.rem_euclid(1.0);
                 let sector = ((phase * f64::from(CONSTELLATION_SECTORS)).floor() as u32)
                     .min(CONSTELLATION_SECTORS - 1);
-                let pattern = constellation_pattern(context.pressing_seed);
-                let open = pattern & (1 << sector) != 0;
+                let open = coeffs.constellation_pattern & (1 << sector) != 0;
                 let target = if open { 1.0 } else { 1.0 - self.amount * 0.96 };
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
-                let alpha = 1.0 - (-1.0 / (sample_rate * 0.0018)).exp();
-                self.gate_gain += (target - self.gate_gain) * alpha;
+                self.gate_gain += (target - self.gate_gain) * coeffs.constellation_alpha;
                 for sample in frame.iter_mut().take(channel_count) {
                     *sample = (f64::from(*sample) * self.gate_gain) as f32;
                 }
             }
             VINYL_VFX_INNER_FIRE => {
                 let heat = self.amount * (0.35 + 0.65 * radius.powf(1.35));
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
                 let cutoff = 18_000.0 - heat * 11_000.0;
-                let alpha = 1.0 - (-TAU * cutoff / sample_rate).exp();
+                let alpha = 1.0 - (-TAU * cutoff / coeffs.sample_rate).exp();
                 for channel in 0..channel_count {
                     let driven = (f64::from(dry[channel]) * (1.0 + heat * 1.8)).tanh();
                     self.lowpass[channel] += (driven - self.lowpass[channel]) * alpha;
@@ -596,13 +814,7 @@ impl VinylVfxProcessor {
             }
             VINYL_VFX_WORN_HALO => {
                 let wear_index = wear_bin(turns);
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
-                // A bin is one angle of the revolution, so the stylus
-                // is over it for `frames per turn / WEAR_BINS` frames of
-                // each pass rather than for the whole pass. The rate
-                // carries that factor: without it the twenty seconds is
-                // twenty seconds times the bin count, which is eleven hours
-                // on one locked groove.
+                let sample_rate = coeffs.sample_rate;
                 let increment =
                     self.amount * WEAR_BINS as f64 / (sample_rate * WEAR_FULL_SECONDS);
                 self.wear[wear_index] =
@@ -623,71 +835,34 @@ impl VinylVfxProcessor {
                 }
             }
             VINYL_VFX_PINCH => {
-                // A round stylus sitting in a V is pushed *up* as the walls
-                // close on it, either way it swings. So a lateral cut
-                // generates a vertical one at twice the frequency — the
-                // record's own way of making width out of something cut in
-                // mono. Real; it is why pinch effect is something cutting
-                // engineers have to allow for.
-                //
-                // The rise is smooth. It goes as the *square* of the lateral
-                // displacement, not as its absolute value: rectifying has a
-                // corner at zero, and a corner is not a second harmonic but
-                // every even harmonic at once, most of them above Nyquist
-                // and folding back as grit. Squaring has no corner.
-                //
-                // And the swing that pinches is the big slow one. A stylus
-                // is only carried far enough up the walls to matter by bass,
-                // so the lateral is band-limited before it is squared, which
-                // also puts the octave it generates nowhere near Nyquist.
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
                 let lateral = (f64::from(dry[0]) + f64::from(dry[1])) * 0.5;
                 let vertical = (f64::from(dry[0]) - f64::from(dry[1])) * 0.5;
-                let swing_alpha = 1.0 - (-TAU * PINCH_SWING_HZ / sample_rate).exp();
-                self.lowpass[1] += (lateral - self.lowpass[1]) * swing_alpha;
+                self.lowpass[1] += (lateral - self.lowpass[1]) * coeffs.pinch_swing_alpha;
                 let squared = self.lowpass[1] * self.lowpass[1];
-                // Squaring leaves a standing offset behind, and under it
-                // the difference of every pair of partials in the band. The
-                // stylus rides on none of that: the offset is not music, and
-                // the differences run below the octave the scene is for.
-                // Four poles at PINCH_RIDE_FLOOR_HZ take them together.
-                let floor_alpha = 1.0 - (-TAU * PINCH_RIDE_FLOOR_HZ / sample_rate).exp();
+                let floor_alpha = coeffs.pinch_floor_alpha;
                 self.lowpass[0] += (squared - self.lowpass[0]) * floor_alpha;
                 let mut ridden = squared - self.lowpass[0];
                 for pole in 0..3 {
                     self.highpass[pole] += (ridden - self.highpass[pole]) * floor_alpha;
                     ridden -= self.highpass[pole];
                 }
-                // Bounded rather than clipped: a stylus can only ride so far
-                // up a wall before it leaves it, and a clamp here is a
-                // fuzzbox.
                 let ride = (ridden * self.amount * PINCH_RIDE).tanh();
                 let headroom = 1.0 / (1.0 + self.amount * PINCH_HEADROOM);
                 frame[0] = soft_limit((lateral + vertical + ride) * headroom);
                 frame[1] = soft_limit((lateral - vertical - ride) * headroom);
                 if channel_count == 2 {
-                    self.bass_to_middle(frame, sample_rate);
+                    self.bass_to_middle(frame, coeffs);
                 }
             }
             VINYL_VFX_NULL_POINTS => {
-                // A pivoted arm is tangent to the groove at exactly two
-                // radii and wrong everywhere else, and the error it leaves
-                // is mostly second harmonic. So the grit is a *place on the
-                // record*: it blooms at the edge, falls to nothing at the
-                // outer null, rises again through the middle and dies at the
-                // inner one. The two walls do not meet the error at the same
-                // angle, so they do not take the same amount of it.
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
                 let tangency = (radius - NULL_POINT_OUTER) * (radius - NULL_POINT_INNER);
                 let bend = (tangency.abs() * NULL_POINT_ERROR_SCALE).min(1.0)
                     * self.amount
                     * 0.9;
-                let dc_alpha = 1.0 - (-TAU * 18.0 / sample_rate).exp();
+                let dc_alpha = coeffs.null_dc_alpha;
                 let lean = [bend, bend * 0.72];
                 for channel in 0..channel_count {
                     let sample = f64::from(dry[channel]);
-                    // Squaring is the second harmonic, and it arrives with a
-                    // standing offset that has to go back out.
                     let squared = sample * sample;
                     self.lowpass[channel] += (squared - self.lowpass[channel]) * dc_alpha;
                     frame[channel] =
@@ -695,26 +870,10 @@ impl VinylVfxProcessor {
                 }
             }
             VINYL_VFX_OVERCUT => {
-                // Every other scene reads the groove and leaves it as it
-                // found it. This one cuts back into it: what comes out is
-                // written where it was read, so the next revolution arrives
-                // carrying the last one, and the one before that. A delay
-                // whose line is the record and whose time is a turn, by
-                // construction rather than by setting.
-                //
-                // Each pass loses its air, the way a plate cut from a plate
-                // does, and the sum is taken through tanh rather than
-                // clipped: it thickens and compresses into itself instead of
-                // shattering.
-                let sample_rate = finite_or(context.sample_rate, 48_000.0).max(1.0);
                 let previous = self.read_polar(turns - direction, channel_count);
                 let layer = OVERCUT_LAYER_MINIMUM + self.amount * OVERCUT_LAYER_RANGE;
-                let alpha = 1.0 - (-TAU * 7_000.0 / sample_rate).exp();
-                // Each generation loses its bottom as well as its air. A
-                // one-pole lowpass passes DC at unity, so with no floor the
-                // loop sums its own offset and everything under the turn
-                // rate with it, at `layer` a revolution.
-                let floor_alpha = 1.0 - (-TAU * OVERCUT_FLOOR_HZ / sample_rate).exp();
+                let alpha = coeffs.overcut_alpha;
+                let floor_alpha = coeffs.overcut_floor_alpha;
                 for channel in 0..channel_count {
                     self.lowpass[channel] +=
                         (f64::from(previous[channel]) - self.lowpass[channel]) * alpha;
@@ -724,41 +883,46 @@ impl VinylVfxProcessor {
                     frame[channel] =
                         (f64::from(dry[channel]) + layered * layer).tanh() as f32;
                 }
-                // Before the pass is written back, so a generation cannot
-                // hand its excess to the next one.
                 if channel_count == 2 {
-                    self.bass_to_middle(frame, sample_rate);
+                    self.bass_to_middle(frame, coeffs);
                 }
             }
             _ => {}
         }
 
-        // OVERCUT is the one scene that keeps what it made rather than what
-        // it was handed. Everything else leaves the groove as it found it.
-        let cut = if self.scene == VINYL_VFX_OVERCUT {
-            *frame
-        } else {
-            dry
-        };
-        self.write_polar(turns, cut);
+        // Only scenes backed by polar memory need to record passes into it.
+        // OVERCUT keeps what it made; the other polar scenes record the dry pass.
+        if coeffs.needs_polar {
+            let cut = if self.scene == VINYL_VFX_OVERCUT {
+                *frame
+            } else {
+                dry
+            };
+            self.write_polar(turns, cut);
+        }
     }
 
     /// Interpolated read at an unwrapped turn coordinate. Bins whose write
-    /// tag disagrees with the requested time contribute silence rather than
-    /// another revolution's audio.
+    /// tag disagrees with the requested revolution contribute silence rather
+    /// than another revolution's audio.
     fn read_polar(&self, turns: f64, channel_count: usize) -> [f32; 2] {
+        let Some(polar) = self.polar.as_deref() else {
+            return [0.0; 2];
+        };
         let turns = finite_or(turns, 0.0);
         let bin_position = turns * POLAR_BINS as f64;
-        let base = bin_position.floor();
-        let fraction = bin_position - base;
+        let base_f = bin_position.floor();
+        let fraction = bin_position - base_f;
+        let base = base_f as i64;
         let mut value = [0.0_f64; 2];
-        for (step, weight) in [(0.0, 1.0 - fraction), (1.0, fraction)] {
-            let unwrapped = base + step;
-            let index = wrap_bin(unwrapped);
-            let expected = unwrapped / POLAR_BINS as f64;
-            if (self.polar_written[index] - expected).abs() <= POLAR_TAG_TOLERANCE {
-                value[0] += f64::from(self.polar_samples[index][0]) * weight;
-                value[1] += f64::from(self.polar_samples[index][1]) * weight;
+        for (step, weight) in [(0_i64, 1.0 - fraction), (1_i64, fraction)] {
+            let unwrapped = base.wrapping_add(step);
+            let index = (unwrapped as usize) & POLAR_BIN_MASK;
+            let expected_turn = (unwrapped >> POLAR_BIN_SHIFT) as i32;
+            if polar.written[index] == expected_turn && expected_turn != POLAR_UNWRITTEN_TURN {
+                let sample = polar.samples[index];
+                value[0] += f64::from(sample[0]) * weight;
+                value[1] += f64::from(sample[1]) * weight;
             }
         }
         let mut frame = [value[0] as f32, value[1] as f32];
@@ -772,6 +936,9 @@ impl VinylVfxProcessor {
     /// write with linearly interpolated audio so the memory has no holes at
     /// any platter speed, in either direction.
     fn write_polar(&mut self, turns: f64, frame: [f32; 2]) {
+        let Some(polar) = self.polar.as_deref_mut() else {
+            return;
+        };
         let turns = finite_or(turns, 0.0);
         let bin_position = turns * POLAR_BINS as f64;
         if let Some((previous_turns, previous_frame)) = self.last_write {
@@ -779,38 +946,38 @@ impl VinylVfxProcessor {
             let span = bin_position - previous_position;
             // A jump wider than a quarter turn is a seek, not a pass.
             if span != 0.0 && span.abs() <= POLAR_BINS as f64 * 0.25 {
+                let inv_span = 1.0 / span;
                 let low = previous_position.min(bin_position);
                 let high = previous_position.max(bin_position);
-                let mut bin = low.ceil();
-                while bin <= high {
-                    let t = ((bin - previous_position) / span).clamp(0.0, 1.0);
-                    let index = wrap_bin(bin);
-                    self.polar_samples[index] = [
+                let start_bin = low.ceil() as i64;
+                let end_bin = high.floor() as i64;
+                for bin_i in start_bin..=end_bin {
+                    let t = ((bin_i as f64 - previous_position) * inv_span).clamp(0.0, 1.0);
+                    let index = (bin_i as usize) & POLAR_BIN_MASK;
+                    let turn_tag = (bin_i >> POLAR_BIN_SHIFT) as i32;
+                    polar.samples[index] = [
                         lerp(previous_frame[0], frame[0], t),
                         lerp(previous_frame[1], frame[1], t),
                     ];
-                    if !self.polar_written[index].is_finite() {
-                        self.polar_filled += 1;
+                    if polar.written[index] == POLAR_UNWRITTEN_TURN {
+                        polar.filled += 1;
                     }
-                    self.polar_written[index] = bin / POLAR_BINS as f64;
-                    bin += 1.0;
+                    polar.written[index] = turn_tag;
                 }
                 self.last_write = Some((turns, frame));
                 return;
             }
         }
-        let index = wrap_bin(bin_position.floor());
-        self.polar_samples[index] = frame;
-        if !self.polar_written[index].is_finite() {
-            self.polar_filled += 1;
+        let bin_i = bin_position.floor() as i64;
+        let index = (bin_i as usize) & POLAR_BIN_MASK;
+        let turn_tag = (bin_i >> POLAR_BIN_SHIFT) as i32;
+        polar.samples[index] = frame;
+        if polar.written[index] == POLAR_UNWRITTEN_TURN {
+            polar.filled += 1;
         }
-        self.polar_written[index] = bin_position.floor() / POLAR_BINS as f64;
+        polar.written[index] = turn_tag;
         self.last_write = Some((turns, frame));
     }
-}
-
-fn wrap_bin(unwrapped: f64) -> usize {
-    (unwrapped.rem_euclid(POLAR_BINS as f64) as usize).min(POLAR_BINS - 1)
 }
 
 fn wear_bin(turns: f64) -> usize {
@@ -842,10 +1009,6 @@ fn constellation_pattern(seed: u32) -> u32 {
         hash = hash.wrapping_add(0x9E37_79B9);
     }
     CONSTELLATION_DEFAULT_PATTERN
-}
-
-fn interpolate(start: f64, end: f64, progress: f64) -> f64 {
-    finite_or(start, 0.0) + (finite_or(end, start) - finite_or(start, 0.0)) * progress
 }
 
 fn finite_or(value: f64, fallback: f64) -> f64 {

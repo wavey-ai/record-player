@@ -546,12 +546,13 @@ impl ScratchGate {
     }
 
     pub fn set_preset(&mut self, preset: ScratchPreset) {
-        if preset != self.preset {
-            self.forward_learned_span = preset.initial_stroke_span();
-            self.reverse_learned_span = preset.initial_stroke_span();
-            self.forward_span_observations = 0;
-            self.reverse_span_observations = 0;
+        if preset == self.preset {
+            return;
         }
+        self.forward_learned_span = preset.initial_stroke_span();
+        self.reverse_learned_span = preset.initial_stroke_span();
+        self.forward_span_observations = 0;
+        self.reverse_span_observations = 0;
         self.preset = preset;
         self.clicks = preset.default_clicks();
         self.reset_phrase();

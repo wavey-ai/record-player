@@ -9,11 +9,34 @@ const MIN_SINC_RADIUS: isize = 12;
 const SINC_RADIUS_OUTPUT_FRAMES: f64 = 8.0;
 const MAX_SINC_RADIUS: isize = 256;
 const RENDERED_CUTOFF: f64 = 0.44;
-const BANDLIMIT_BLEND_START: f64 = 1.05;
+pub(crate) const BANDLIMIT_BLEND_START: f64 = 1.05;
 const BANDLIMIT_BLEND_END: f64 = 1.5;
 
+#[inline]
 fn clamped_sample(channel: &[f32], index: isize) -> f64 {
     channel[index.clamp(0, channel.len().saturating_sub(1) as isize) as usize] as f64
+}
+
+#[inline]
+fn four_neighbors(channel: &[f32], index: isize) -> (f64, f64, f64, f64) {
+    let len = channel.len();
+    if index >= 1 && (index as usize) + 2 < len {
+        let i = index as usize;
+        let window = &channel[i - 1..=i + 2];
+        (
+            f64::from(window[0]),
+            f64::from(window[1]),
+            f64::from(window[2]),
+            f64::from(window[3]),
+        )
+    } else {
+        (
+            clamped_sample(channel, index - 1),
+            clamped_sample(channel, index),
+            clamped_sample(channel, index + 1),
+            clamped_sample(channel, index + 2),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -26,17 +49,16 @@ fn sinc(value: f64) -> f64 {
     }
 }
 
+#[inline]
 fn cubic(channel: &[f32], position: f64) -> f64 {
     let index = position.floor() as isize;
     let t = position - index as f64;
-    let p0 = clamped_sample(channel, index - 1);
-    let p1 = clamped_sample(channel, index);
-    let p2 = clamped_sample(channel, index + 1);
-    let p3 = clamped_sample(channel, index + 2);
+    let (p0, p1, p2, p3) = four_neighbors(channel, index);
     catmull_rom_sample(p0, p1, p2, p3, t)
 }
 
 /// Interpolates one sample from four consecutive values.
+#[inline]
 pub(crate) fn catmull_rom_sample(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     let a = p2 - p0;
     let b = 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3;
@@ -56,7 +78,20 @@ fn bandlimited(channel: &[f32], position: f64, source_step: f64) -> f64 {
         (SINC_RADIUS_OUTPUT_FRAMES * speed).clamp(MIN_SINC_RADIUS as f64, MAX_SINC_RADIUS as f64);
     let tap_radius = radius.ceil() as isize;
     let center = position.floor() as isize;
-    let first_tap = center - tap_radius + 1;
+    let mut first_tap = center - tap_radius + 1;
+    let mut last_tap = center + tap_radius;
+    // Trim taps outside `|position - tap| < radius` once before the loop so
+    // the inner convolution loop has no radial guard branch.
+    while first_tap <= last_tap && (position - first_tap as f64) >= radius {
+        first_tap += 1;
+    }
+    while last_tap >= first_tap && (last_tap as f64 - position) >= radius {
+        last_tap -= 1;
+    }
+    if first_tap > last_tap {
+        return cubic(channel, position);
+    }
+
     let mut distance = position - first_tap as f64;
     let kernel_step = std::f64::consts::TAU * cutoff;
     let (kernel_step_sin, kernel_step_cos) = kernel_step.sin_cos();
@@ -66,31 +101,56 @@ fn bandlimited(channel: &[f32], position: f64, source_step: f64) -> f64 {
     let (mut window_sin, mut window_cos) = (window_step * distance).sin_cos();
     let mut weighted = 0.0;
     let mut weight_sum = 0.0;
+    let two_cutoff = 2.0 * cutoff;
+    const INV_PI: f64 = std::f64::consts::FRAC_1_PI;
 
-    for tap in first_tap..=(center + tap_radius) {
-        let normalized_distance = (distance / radius).abs();
-        if normalized_distance < 1.0 {
+    if first_tap >= 0 && (last_tap as usize) < channel.len() {
+        // Interior fast path: slice bounds are checked once outside the loop.
+        for &raw in &channel[first_tap as usize..=last_tap as usize] {
             let double_window_cos = 2.0 * window_cos * window_cos - 1.0;
             let window = 0.42 + 0.5 * window_cos + 0.08 * double_window_cos;
             let lowpass = if distance.abs() < 1e-9 {
-                2.0 * cutoff
+                two_cutoff
             } else {
-                kernel_sin / (std::f64::consts::PI * distance)
+                kernel_sin * INV_PI / distance
+            };
+            let weight = lowpass * window;
+            weighted += f64::from(raw) * weight;
+            weight_sum += weight;
+
+            let next_kernel_sin = kernel_sin * kernel_step_cos - kernel_cos * kernel_step_sin;
+            let next_kernel_cos = kernel_cos * kernel_step_cos + kernel_sin * kernel_step_sin;
+            kernel_sin = next_kernel_sin;
+            kernel_cos = next_kernel_cos;
+            let next_window_sin = window_sin * window_step_cos - window_cos * window_step_sin;
+            let next_window_cos = window_cos * window_step_cos + window_sin * window_step_sin;
+            window_sin = next_window_sin;
+            window_cos = next_window_cos;
+            distance -= 1.0;
+        }
+    } else {
+        for tap in first_tap..=last_tap {
+            let double_window_cos = 2.0 * window_cos * window_cos - 1.0;
+            let window = 0.42 + 0.5 * window_cos + 0.08 * double_window_cos;
+            let lowpass = if distance.abs() < 1e-9 {
+                two_cutoff
+            } else {
+                kernel_sin * INV_PI / distance
             };
             let weight = lowpass * window;
             weighted += clamped_sample(channel, tap) * weight;
             weight_sum += weight;
-        }
 
-        let next_kernel_sin = kernel_sin * kernel_step_cos - kernel_cos * kernel_step_sin;
-        let next_kernel_cos = kernel_cos * kernel_step_cos + kernel_sin * kernel_step_sin;
-        kernel_sin = next_kernel_sin;
-        kernel_cos = next_kernel_cos;
-        let next_window_sin = window_sin * window_step_cos - window_cos * window_step_sin;
-        let next_window_cos = window_cos * window_step_cos + window_sin * window_step_sin;
-        window_sin = next_window_sin;
-        window_cos = next_window_cos;
-        distance -= 1.0;
+            let next_kernel_sin = kernel_sin * kernel_step_cos - kernel_cos * kernel_step_sin;
+            let next_kernel_cos = kernel_cos * kernel_step_cos + kernel_sin * kernel_step_sin;
+            kernel_sin = next_kernel_sin;
+            kernel_cos = next_kernel_cos;
+            let next_window_sin = window_sin * window_step_cos - window_cos * window_step_sin;
+            let next_window_cos = window_cos * window_step_cos + window_sin * window_step_sin;
+            window_sin = next_window_sin;
+            window_cos = next_window_cos;
+            distance -= 1.0;
+        }
     }
 
     if weight_sum.abs() > 1e-12 {
@@ -100,6 +160,7 @@ fn bandlimited(channel: &[f32], position: f64, source_step: f64) -> f64 {
     }
 }
 
+#[inline]
 pub(crate) fn adaptive_sample(channel: &[f32], position: f64, source_step: f64) -> Option<f64> {
     if channel.len() < 2 || !position.is_finite() || !source_step.is_finite() {
         return None;
@@ -109,16 +170,57 @@ pub(crate) fn adaptive_sample(channel: &[f32], position: f64, source_step: f64) 
     }
 
     let speed = source_step.abs();
+    if speed >= BANDLIMIT_BLEND_END {
+        return Some(bandlimited(channel, position, speed));
+    }
     let cubic_sample = cubic(channel, position);
     if speed <= BANDLIMIT_BLEND_START {
         return Some(cubic_sample);
     }
     let sinc_sample = bandlimited(channel, position, speed);
-    if speed >= BANDLIMIT_BLEND_END {
-        return Some(sinc_sample);
-    }
     let blend = (speed - BANDLIMIT_BLEND_START) / (BANDLIMIT_BLEND_END - BANDLIMIT_BLEND_START);
     Some(cubic_sample + (sinc_sample - cubic_sample) * blend)
+}
+
+/// Evaluates the interpolated sample together with the local groove slope and
+/// curvature from one 4-sample read and at most one bandlimited evaluation.
+#[inline]
+pub(crate) fn adaptive_sample_with_derivatives(
+    channel: &[f32],
+    position: f64,
+    source_step: f64,
+) -> Option<(f64, f64, f64)> {
+    if channel.len() < 2 || !position.is_finite() || !source_step.is_finite() {
+        return None;
+    }
+    if position < 0.0 || position >= channel.len().saturating_sub(1) as f64 {
+        return None;
+    }
+
+    let index = position.floor() as isize;
+    let t = position - index as f64;
+    let (p0, p1, p2, p3) = four_neighbors(channel, index);
+    let a = p2 - p0;
+    let b = 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3;
+    let c = 3.0 * (p1 - p2) + p3 - p0;
+    let slope = 0.5 * (a + 2.0 * b * t + 3.0 * c * t * t);
+    let curvature = (p0 - 2.0 * p1 + p2) * (1.0 - t) + (p1 - 2.0 * p2 + p3) * t;
+
+    let speed = source_step.abs();
+    if speed >= BANDLIMIT_BLEND_END {
+        return Some((bandlimited(channel, position, speed), slope, curvature));
+    }
+    let cubic_sample = p1 + 0.5 * t * (a + t * (b + t * c));
+    if speed <= BANDLIMIT_BLEND_START {
+        return Some((cubic_sample, slope, curvature));
+    }
+    let sinc_sample = bandlimited(channel, position, speed);
+    let blend = (speed - BANDLIMIT_BLEND_START) / (BANDLIMIT_BLEND_END - BANDLIMIT_BLEND_START);
+    Some((
+        cubic_sample + (sinc_sample - cubic_sample) * blend,
+        slope,
+        curvature,
+    ))
 }
 
 #[cfg(test)]
