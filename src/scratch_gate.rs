@@ -6,9 +6,9 @@ use thiserror::Error;
 
 pub const MIN_SCRATCH_CLICKS: u8 = 1;
 pub const MAX_SCRATCH_CLICKS: u8 = 8;
-pub const SCRATCH_GATE_ALGORITHM_VERSION: u32 = 10;
-pub const SCRATCH_GATE_SNAPSHOT_VERSION: u32 = 4;
-pub const SCRATCH_PERFORMANCE_SNAPSHOT_VERSION: u32 = 4;
+pub const SCRATCH_GATE_ALGORITHM_VERSION: u32 = 11;
+pub const SCRATCH_GATE_SNAPSHOT_VERSION: u32 = 5;
+pub const SCRATCH_PERFORMANCE_SNAPSHOT_VERSION: u32 = 5;
 pub const MAXIMUM_SCRATCH_RECORD_RATE: f64 = 20.0;
 const MAXIMUM_SCRATCH_RECORD_RATE_ROUNDOFF: f64 = 1.0e-10;
 const MAXIMUM_FRAME_DELTA_SECONDS: f64 = 1.0 / 8_000.0;
@@ -24,20 +24,37 @@ const MIN_LEARNED_SPAN: f64 = 0.04;
 const MAX_LEARNED_SPAN: f64 = 0.80;
 const SPAN_OBSERVATION_WEIGHTS: [f64; 4] = [1.0, 0.70, 0.55, 0.40];
 const OBSERVATIONS_FOR_FULL_SPAN_CONFIDENCE: u32 = 4;
+const DRUM_MIN_OPEN_SECONDS: f64 = 0.026;
 const DRUM_MAX_OPEN_SECONDS: f64 = 0.055;
 const DRUM_OPEN_SPAN_FRACTION: f64 = 0.18;
 const DRUM_ACCELERATION_FILTER_SECONDS: f64 = 0.008;
 const DRUM_ACCELERATION_TRIGGER: f64 = 6.0;
+const DRUM_ACCELERATION_REARM: f64 = 2.5;
+const DRUM_REVERSE_ACCELERATION_TRIGGER: f64 = 10.0;
 const DRUM_TRIGGER_MIN_RATE: f64 = 0.14;
+const DRUM_REVERSE_TRIGGER_MIN_RATE: f64 = 0.75;
 const DRUM_REFRACTORY_SECONDS: f64 = 0.045;
-const STAB_OPEN_START_FRACTION: f64 = 0.04;
-const CHIRP_EDGE_MUTE_FRACTION: f64 = 0.04;
-const TRANSFORM_OPEN_FRACTION: f64 = 0.24;
-const FLARE_NOTCH_HALF_WIDTH: f64 = 0.07;
-const CRAB_BURST_START: f64 = 0.18;
-const CRAB_BURST_END: f64 = 0.72;
-const CRAB_PULSE_HALF_WIDTH: f64 = 0.035;
-const CRAB_PULSE_WIDTH_BUDGET: f64 = 0.22;
+const STAB_OPEN_START_FRACTION: f64 = 0.02;
+const STAB_DECEL_ARM_PROGRESS: f64 = 0.30;
+const STAB_DECEL_MIN_PEAK_RATE: f64 = 0.25;
+const STAB_DECEL_CLOSE_RATIO: f64 = 0.45;
+const STAB_LEARNED_UPPER_CUTOFF: f64 = 0.84;
+const CHIRP_REVERSE_OPEN_FRACTION: f64 = 0.08;
+const CHIRP_DECEL_ARM_PROGRESS: f64 = 0.22;
+const CHIRP_DECEL_MIN_PEAK_RATE: f64 = 0.25;
+const CHIRP_DECEL_CLOSE_RATIO: f64 = 0.55;
+const CHIRP_LEARNED_APEX_CUTOFF: f64 = 0.72;
+const CHIRP_PAUSE_HIDE_PROGRESS: f64 = 0.25;
+const TRANSFORM_OPEN_START: f64 = 0.16;
+const TRANSFORM_OPEN_END: f64 = 0.44;
+const FLARE_NOTCH_TARGET_SECONDS: f64 = 0.018;
+const FLARE_NOTCH_MIN_SPACING_SHARE: f64 = 0.08;
+const FLARE_NOTCH_MAX_SPACING_SHARE: f64 = 0.34;
+const CRAB_BURST_START: f64 = 0.12;
+const CRAB_BURST_MAX_END: f64 = 0.84;
+const CRAB_FINGER_PERIOD_SECONDS: f64 = 0.030;
+const CRAB_PULSE_DUTY: f64 = 0.46;
+const CRAB_REVERSE_WHIP_RATE: f64 = 1.15;
 const OPEN_SLOW_TIME_CONSTANT_SECONDS: f64 = 0.0015;
 const OPEN_FAST_TIME_CONSTANT_SECONDS: f64 = 0.00035;
 const CLOSE_SLOW_TIME_CONSTANT_SECONDS: f64 = 0.0020;
@@ -235,6 +252,7 @@ pub struct ScratchGate {
     pending_stroke_travel: f64,
     rest_seconds: f64,
     stroke_travel: f64,
+    stroke_peak_speed: f64,
     forward_learned_span: f64,
     reverse_learned_span: f64,
     forward_span_observations: u32,
@@ -246,6 +264,7 @@ pub struct ScratchGate {
     drum_filter_delta_seconds: f64,
     drum_filter_alpha: f64,
     drum_attack_armed: bool,
+    drum_accel_armed: bool,
     drum_open: bool,
     drum_elapsed: f64,
     drum_travel: f64,
@@ -523,6 +542,7 @@ impl ScratchGate {
             pending_stroke_travel: 0.0,
             rest_seconds: 0.0,
             stroke_travel: 0.0,
+            stroke_peak_speed: 0.0,
             forward_learned_span: preset.initial_stroke_span(),
             reverse_learned_span: preset.initial_stroke_span(),
             forward_span_observations: 0,
@@ -534,6 +554,7 @@ impl ScratchGate {
             drum_filter_delta_seconds: 0.0,
             drum_filter_alpha: 1.0,
             drum_attack_armed: false,
+            drum_accel_armed: false,
             drum_open: false,
             drum_elapsed: 0.0,
             drum_travel: 0.0,
@@ -549,10 +570,12 @@ impl ScratchGate {
         if preset == self.preset {
             return;
         }
-        self.forward_learned_span = preset.initial_stroke_span();
-        self.reverse_learned_span = preset.initial_stroke_span();
-        self.forward_span_observations = 0;
-        self.reverse_span_observations = 0;
+        if self.forward_span_observations == 0 {
+            self.forward_learned_span = preset.initial_stroke_span();
+        }
+        if self.reverse_span_observations == 0 {
+            self.reverse_learned_span = preset.initial_stroke_span();
+        }
         self.preset = preset;
         self.clicks = preset.default_clicks();
         self.reset_phrase();
@@ -734,6 +757,7 @@ impl ScratchGate {
         if event == MotionEvent::Reversal {
             self.learn_completed_stroke(completed_stroke_direction);
             self.stroke_travel = confirmed_travel;
+            self.stroke_peak_speed = 0.0;
             self.phase = 0.0;
         } else if matches!(event, MotionEvent::Onset | MotionEvent::Resume) {
             self.stroke_travel += confirmed_travel;
@@ -752,6 +776,9 @@ impl ScratchGate {
             );
             if !current_frame_is_already_confirmed {
                 self.stroke_travel += rendered_stroke_travel;
+            }
+            if sign(rendered_rate) == self.direction {
+                self.stroke_peak_speed = self.stroke_peak_speed.max(rendered_rate.abs());
             }
             self.update_phase();
         }
@@ -780,9 +807,11 @@ impl ScratchGate {
         self.pending_stroke_travel = 0.0;
         self.rest_seconds = 0.0;
         self.stroke_travel = 0.0;
+        self.stroke_peak_speed = 0.0;
         self.phase = 0.0;
         self.drum_filtered_rendered_speed = 0.0;
         self.drum_attack_armed = false;
+        self.drum_accel_armed = false;
         self.drum_open = false;
         self.drum_elapsed = 0.0;
         self.drum_travel = 0.0;
@@ -851,6 +880,11 @@ impl ScratchGate {
             || !(0.0..=MAXIMUM_SCRATCH_RECORD_RATE).contains(&self.drum_filtered_rendered_speed)
         {
             return invalid_snapshot("drumFilteredRenderedSpeed");
+        }
+        if !self.stroke_peak_speed.is_finite()
+            || !(0.0..=MAXIMUM_SCRATCH_RECORD_RATE).contains(&self.stroke_peak_speed)
+        {
+            return invalid_snapshot("strokePeakSpeed");
         }
         if self.drum_filter_delta_seconds > 0.1 {
             return invalid_snapshot("drumFilterDeltaSeconds");
@@ -1015,9 +1049,19 @@ impl ScratchGate {
         intent_rate: f64,
         acceleration: f64,
     ) {
+        let min_rate = if self.direction < 0 {
+            DRUM_REVERSE_TRIGGER_MIN_RATE
+        } else {
+            DRUM_TRIGGER_MIN_RATE
+        };
+        let min_accel = if self.direction < 0 {
+            DRUM_REVERSE_ACCELERATION_TRIGGER
+        } else {
+            DRUM_ACCELERATION_TRIGGER
+        };
         let requested_speed = intent_rate.abs().max(rendered_rate.abs());
         if matches!(event, MotionEvent::Onset | MotionEvent::Reversal)
-            && requested_speed >= DRUM_TRIGGER_MIN_RATE
+            && requested_speed >= min_rate
         {
             self.drum_attack_armed = true;
         } else if event == MotionEvent::Rest {
@@ -1026,7 +1070,7 @@ impl ScratchGate {
 
         let rendered_motion_matches = self.moving
             && sign(rendered_rate) == self.direction
-            && rendered_rate.abs() >= DRUM_TRIGGER_MIN_RATE;
+            && rendered_rate.abs() >= min_rate;
         if self.drum_attack_armed
             && rendered_motion_matches
             && self.drum_refractory >= DRUM_REFRACTORY_SECONDS
@@ -1035,9 +1079,12 @@ impl ScratchGate {
             self.drum_attack_armed = false;
         }
 
-        let acceleration_trigger = rendered_motion_matches
-            && rendered_rate.abs() >= DRUM_TRIGGER_MIN_RATE
-            && acceleration >= DRUM_ACCELERATION_TRIGGER
+        if acceleration <= DRUM_ACCELERATION_REARM {
+            self.drum_accel_armed = true;
+        }
+        let acceleration_trigger = self.drum_accel_armed
+            && rendered_motion_matches
+            && acceleration >= min_accel
             && self.drum_refractory >= DRUM_REFRACTORY_SECONDS;
         if acceleration_trigger {
             self.trigger_drum();
@@ -1046,9 +1093,9 @@ impl ScratchGate {
         if self.drum_open {
             self.drum_elapsed += dt;
             self.drum_travel += rendered_stroke_travel;
-            if self.drum_elapsed >= DRUM_MAX_OPEN_SECONDS
-                || self.drum_travel >= self.learned_span() * DRUM_OPEN_SPAN_FRACTION
-            {
+            let travel_completed = self.drum_elapsed >= DRUM_MIN_OPEN_SECONDS
+                && self.drum_travel >= self.learned_span() * DRUM_OPEN_SPAN_FRACTION;
+            if self.drum_elapsed >= DRUM_MAX_OPEN_SECONDS || travel_completed {
                 self.drum_open = false;
             }
         }
@@ -1072,6 +1119,7 @@ impl ScratchGate {
 
     fn trigger_drum(&mut self) {
         self.drum_open = true;
+        self.drum_accel_armed = false;
         self.drum_elapsed = 0.0;
         self.drum_travel = 0.0;
         self.drum_refractory = 0.0;
@@ -1084,41 +1132,98 @@ impl ScratchGate {
         let record_is_at_rest = intent_rate.abs() <= REST_RATE && rendered_rate.abs() <= REST_RATE;
         match self.preset {
             ScratchPreset::Baby => 1.0,
-            ScratchPreset::Stab => f64::from(
-                self.moving
-                    && self.direction > 0
-                    && !reversal_is_pending
-                    && !record_is_at_rest
-                    && self.stroke_progress() >= STAB_OPEN_START_FRACTION,
-            ),
+            ScratchPreset::Stab => {
+                let progress = self.stroke_progress();
+                let decel_cut = progress >= STAB_DECEL_ARM_PROGRESS
+                    && self.stroke_peak_speed >= STAB_DECEL_MIN_PEAK_RATE
+                    && rendered_rate.abs() <= self.stroke_peak_speed * STAB_DECEL_CLOSE_RATIO;
+                let apex_cut =
+                    self.forward_span_observations > 0 && progress >= STAB_LEARNED_UPPER_CUTOFF;
+                f64::from(
+                    self.moving
+                        && self.direction > 0
+                        && !reversal_is_pending
+                        && !record_is_at_rest
+                        && progress >= STAB_OPEN_START_FRACTION
+                        && !decel_cut
+                        && !apex_cut,
+                )
+            }
             ScratchPreset::Chirp => {
-                if !self.moving || reversal_is_pending || record_is_at_rest {
+                let progress = self.stroke_progress();
+                if self.direction == 0 {
+                    // Authentic Chirp starts OPEN at the cue point so the forward attack fires immediately.
+                    1.0
+                } else if self.direction > 0 {
+                    if !self.moving || record_is_at_rest {
+                        // Paused near the bottom cue stays open; paused near the top apex stays closed.
+                        f64::from(progress < CHIRP_PAUSE_HIDE_PROGRESS)
+                    } else if reversal_is_pending {
+                        0.0
+                    } else {
+                        let decel_cut = progress >= CHIRP_DECEL_ARM_PROGRESS
+                            && self.stroke_peak_speed >= CHIRP_DECEL_MIN_PEAK_RATE
+                            && rendered_rate.abs()
+                                <= self.stroke_peak_speed * CHIRP_DECEL_CLOSE_RATIO;
+                        let apex_cut = self.forward_span_observations > 0
+                            && progress >= CHIRP_LEARNED_APEX_CUTOFF;
+                        f64::from(!decel_cut && !apex_cut)
+                    }
+                } else if !self.moving || reversal_is_pending || record_is_at_rest {
                     0.0
                 } else {
-                    f64::from(self.stroke_progress() >= CHIRP_EDGE_MUTE_FRACTION)
+                    f64::from(progress >= CHIRP_REVERSE_OPEN_FRACTION)
                 }
             }
-            ScratchPreset::Transform => {
-                f64::from(self.moving && self.phase < TRANSFORM_OPEN_FRACTION)
-            }
+            ScratchPreset::Transform => f64::from(
+                self.moving
+                    && !reversal_is_pending
+                    && !record_is_at_rest
+                    && self.phase >= TRANSFORM_OPEN_START
+                    && self.phase < TRANSFORM_OPEN_END,
+            ),
             ScratchPreset::Flare => {
                 if !self.moving || self.direction < 0 {
                     1.0
                 } else {
-                    f64::from(distance_from_midpoint(self.phase) >= FLARE_NOTCH_HALF_WIDTH)
+                    f64::from(!flare_notch_is_closed(
+                        self.repeating_phrase_progress(),
+                        self.clicks,
+                        self.learned_span(),
+                        rendered_rate.abs(),
+                    ))
                 }
             }
-            ScratchPreset::Crab => f64::from(
-                self.moving && crab_pulse_is_open(self.repeating_phrase_progress(), self.clicks),
-            ),
+            ScratchPreset::Crab => {
+                let reverse_allowed =
+                    self.direction < 0 && self.stroke_peak_speed >= CRAB_REVERSE_WHIP_RATE;
+                let active_direction = self.direction > 0 || reverse_allowed;
+                f64::from(
+                    self.moving
+                        && active_direction
+                        && !reversal_is_pending
+                        && !record_is_at_rest
+                        && crab_pulse_is_open(
+                            self.repeating_phrase_progress(),
+                            self.clicks,
+                            self.learned_span(),
+                            self.stroke_peak_speed.max(rendered_rate.abs()),
+                        ),
+                )
+            }
             ScratchPreset::Orbit => {
                 if !self.moving {
                     1.0
                 } else {
-                    f64::from(distance_from_midpoint(self.phase) >= FLARE_NOTCH_HALF_WIDTH)
+                    f64::from(!flare_notch_is_closed(
+                        self.repeating_phrase_progress(),
+                        self.clicks,
+                        self.learned_span(),
+                        rendered_rate.abs(),
+                    ))
                 }
             }
-            ScratchPreset::Drum => f64::from(self.drum_open),
+            ScratchPreset::Drum => f64::from(self.drum_open && !reversal_is_pending),
         }
     }
 
@@ -1208,30 +1313,40 @@ fn lerp(start: f64, end: f64, amount: f64) -> f64 {
     start + (end - start) * amount
 }
 
-fn distance_from_midpoint(phase: f64) -> f64 {
-    (phase - 0.5).abs()
-}
-
-fn crab_pulse_is_open(progress: f64, clicks: u8) -> bool {
+fn flare_notch_is_closed(progress: f64, clicks: u8, learned_span: f64, speed: f64) -> bool {
     let clicks = clicks.clamp(MIN_SCRATCH_CLICKS, MAX_SCRATCH_CLICKS);
-    let pulse_half_width = CRAB_PULSE_HALF_WIDTH.min(CRAB_PULSE_WIDTH_BUDGET / f64::from(clicks));
-    if progress < CRAB_BURST_START - pulse_half_width
-        || progress > CRAB_BURST_END + pulse_half_width
-    {
-        return false;
-    }
-    if clicks == 1 {
-        let center = (CRAB_BURST_START + CRAB_BURST_END) * 0.5;
-        return (progress - center).abs() <= pulse_half_width;
-    }
-    let spacing = (CRAB_BURST_END - CRAB_BURST_START) / f64::from(clicks - 1);
-    for pulse in 0..clicks {
-        let center = CRAB_BURST_START + f64::from(pulse) * spacing;
-        if (progress - center).abs() <= pulse_half_width {
+    let spacing = 1.0 / f64::from(clicks + 1);
+    let stroke_seconds = learned_span.max(MIN_LEARNED_SPAN) / speed.max(MOTION_ONSET_RATE);
+    let physical_width = FLARE_NOTCH_TARGET_SECONDS / stroke_seconds;
+    let notch_width = physical_width.clamp(
+        spacing * FLARE_NOTCH_MIN_SPACING_SHARE,
+        spacing * FLARE_NOTCH_MAX_SPACING_SHARE,
+    );
+    let half_width = notch_width * 0.5;
+    for click in 1..=clicks {
+        let center = f64::from(click) * spacing;
+        if (progress - center).abs() <= half_width {
             return true;
         }
     }
     false
+}
+
+fn crab_pulse_is_open(progress: f64, clicks: u8, learned_span: f64, speed: f64) -> bool {
+    let clicks = clicks.clamp(MIN_SCRATCH_CLICKS, MAX_SCRATCH_CLICKS);
+    let available_span = CRAB_BURST_MAX_END - CRAB_BURST_START;
+    let stroke_seconds = learned_span.max(MIN_LEARNED_SPAN) / speed.max(MOTION_ONSET_RATE);
+    let target_burst_seconds = f64::from(clicks) * CRAB_FINGER_PERIOD_SECONDS;
+    let burst_span = (target_burst_seconds / stroke_seconds).clamp(
+        (0.06 * f64::from(clicks)).min(available_span),
+        available_span,
+    );
+    let local = progress - CRAB_BURST_START;
+    if local < 0.0 || local >= burst_span {
+        return false;
+    }
+    let cell = (local / burst_span) * f64::from(clicks);
+    cell.fract() < CRAB_PULSE_DUTY
 }
 
 #[cfg(test)]
@@ -1400,7 +1515,7 @@ mod tests {
             "../tests/fixtures/pvc_005_scratch_semantics.json"
         ))
         .unwrap();
-        assert_eq!(fixture["schemaVersion"], 4);
+        assert_eq!(fixture["schemaVersion"], 5);
         assert_eq!(fixture["caseId"], "PVC-005");
         assert_eq!(fixture["sampleRateHz"], SAMPLE_RATE);
         assert_eq!(fixture["algorithmVersion"], SCRATCH_GATE_ALGORITHM_VERSION);
@@ -1492,32 +1607,73 @@ mod tests {
             techniques[1]["forwardOpenStartFraction"],
             STAB_OPEN_START_FRACTION
         );
+        assert_eq!(
+            techniques[1]["forwardDecelCloseRatio"],
+            STAB_DECEL_CLOSE_RATIO
+        );
+        assert_eq!(
+            techniques[1]["forwardLearnedUpperCutoff"],
+            STAB_LEARNED_UPPER_CUTOFF
+        );
         assert_eq!(techniques[1]["forwardOpenUntilReversalIntent"], true);
         assert_eq!(techniques[1]["reverseTarget"], 0.0);
-        assert_eq!(techniques[2]["edgeMuteFraction"], CHIRP_EDGE_MUTE_FRACTION);
+        assert_eq!(techniques[2]["forwardStartsOpen"], true);
+        assert_eq!(
+            techniques[2]["forwardDecelCloseRatio"],
+            CHIRP_DECEL_CLOSE_RATIO
+        );
+        assert_eq!(
+            techniques[2]["forwardLearnedApexCutoff"],
+            CHIRP_LEARNED_APEX_CUTOFF
+        );
+        assert_eq!(
+            techniques[2]["reverseOpenFraction"],
+            CHIRP_REVERSE_OPEN_FRACTION
+        );
         assert_eq!(techniques[2]["closesOnReversalIntent"], true);
         assert_eq!(techniques[2]["opensAfterPhysicalDirectionChange"], true);
-        assert_eq!(techniques[2]["restTarget"], 0.0);
         assert_eq!(techniques[3]["acceptedAlias"], "transformer");
-        assert_eq!(techniques[3]["openFraction"], TRANSFORM_OPEN_FRACTION);
-        assert_eq!(techniques[4]["notchHalfWidth"], FLARE_NOTCH_HALF_WIDTH);
+        assert_eq!(techniques[3]["openStartFraction"], TRANSFORM_OPEN_START);
+        assert_eq!(techniques[3]["openEndFraction"], TRANSFORM_OPEN_END);
+        assert_eq!(
+            techniques[4]["notchTargetSeconds"],
+            FLARE_NOTCH_TARGET_SECONDS
+        );
+        assert_eq!(
+            techniques[4]["notchMinSpacingShare"],
+            FLARE_NOTCH_MIN_SPACING_SHARE
+        );
+        assert_eq!(
+            techniques[4]["notchMaxSpacingShare"],
+            FLARE_NOTCH_MAX_SPACING_SHARE
+        );
         assert_eq!(techniques[4]["notchedDirections"], serde_json::json!([1]));
-        assert_eq!(techniques[5]["burstFirstCenterFraction"], CRAB_BURST_START);
-        assert_eq!(techniques[5]["burstLastCenterFraction"], CRAB_BURST_END);
+        assert_eq!(techniques[5]["burstStartFraction"], CRAB_BURST_START);
+        assert_eq!(techniques[5]["burstMaxEndFraction"], CRAB_BURST_MAX_END);
         assert_eq!(
-            techniques[5]["maximumPulseHalfWidthFraction"],
-            CRAB_PULSE_HALF_WIDTH
+            techniques[5]["fingerPeriodSeconds"],
+            CRAB_FINGER_PERIOD_SECONDS
+        );
+        assert_eq!(techniques[5]["pulseDuty"], CRAB_PULSE_DUTY);
+        assert_eq!(techniques[5]["reverseWhipRate"], CRAB_REVERSE_WHIP_RATE);
+        assert_eq!(
+            techniques[6]["notchTargetSeconds"],
+            FLARE_NOTCH_TARGET_SECONDS
         );
         assert_eq!(
-            techniques[5]["pulseWidthBudgetFraction"],
-            CRAB_PULSE_WIDTH_BUDGET
+            techniques[6]["notchMinSpacingShare"],
+            FLARE_NOTCH_MIN_SPACING_SHARE
         );
-        assert_eq!(techniques[6]["notchHalfWidth"], FLARE_NOTCH_HALF_WIDTH);
+        assert_eq!(
+            techniques[6]["notchMaxSpacingShare"],
+            FLARE_NOTCH_MAX_SPACING_SHARE
+        );
         assert_eq!(
             techniques[6]["notchedDirections"],
             serde_json::json!([1, -1])
         );
         for (name, value) in [
+            ("minimumOpenSeconds", DRUM_MIN_OPEN_SECONDS),
             ("maximumOpenSeconds", DRUM_MAX_OPEN_SECONDS),
             ("openSpanFraction", DRUM_OPEN_SPAN_FRACTION),
             (
@@ -1528,7 +1684,12 @@ mod tests {
                 "accelerationTriggerRatePerSecond",
                 DRUM_ACCELERATION_TRIGGER,
             ),
+            (
+                "reverseAccelerationTriggerRatePerSecond",
+                DRUM_REVERSE_ACCELERATION_TRIGGER,
+            ),
             ("minimumTriggerRate", DRUM_TRIGGER_MIN_RATE),
+            ("reverseMinimumTriggerRate", DRUM_REVERSE_TRIGGER_MIN_RATE),
             ("refractorySeconds", DRUM_REFRACTORY_SECONDS),
         ] {
             assert_eq!(techniques[7][name], value, "{name}");
@@ -1724,7 +1885,7 @@ mod tests {
             1.0
         );
 
-        for (progress, target) in [(0.039, 0.0), (0.041, 1.0), (0.50, 1.0), (0.99, 1.0)] {
+        for (progress, target) in [(0.015, 0.0), (0.025, 1.0), (0.50, 1.0), (0.99, 1.0)] {
             assert_eq!(
                 target_at_stroke_progress(ScratchPreset::Stab, 1, 1, progress, 2.0),
                 target,
@@ -1736,68 +1897,78 @@ mod tests {
             0.0
         );
 
-        for direction in [1, -1] {
-            assert_eq!(
-                target_at_stroke_progress(ScratchPreset::Chirp, 1, direction, 0.039, 2.0,),
-                0.0
-            );
-            assert_eq!(
-                target_at_stroke_progress(ScratchPreset::Chirp, 1, direction, 0.041, 2.0,),
-                1.0
-            );
-        }
-
+        // Authentic Chirp starts open on forward onset and opens after the top-apex catch on reverse.
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.119, 2.0),
+            target_at_stroke_progress(ScratchPreset::Chirp, 1, 1, 0.01, 2.0),
             1.0
         );
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.121, 2.0),
+            target_at_stroke_progress(ScratchPreset::Chirp, 1, -1, 0.04, 2.0),
             0.0
         );
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.500, 2.0),
+            target_at_stroke_progress(ScratchPreset::Chirp, 1, -1, 0.10, 2.0),
+            1.0
+        );
+
+        // Transform stays closed off standstill and fires uniform mid-cell taps.
+        assert_eq!(
+            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.04, 2.0),
+            0.0
+        );
+        assert_eq!(
+            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.15, 2.0),
+            1.0
+        );
+        assert_eq!(
+            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.30, 2.0),
+            0.0
+        );
+        assert_eq!(
+            target_at_stroke_progress(ScratchPreset::Transform, 2, 1, 0.65, 2.0),
             1.0
         );
 
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Flare, 1, 1, 0.429, 2.0),
+            target_at_stroke_progress(ScratchPreset::Flare, 1, 1, 0.30, 2.0),
             1.0
         );
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Flare, 1, 1, 0.431, 2.0),
+            target_at_stroke_progress(ScratchPreset::Flare, 1, 1, 0.50, 2.0),
             0.0
         );
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Flare, 1, -1, 0.500, 2.0),
+            target_at_stroke_progress(ScratchPreset::Flare, 1, -1, 0.50, 2.0),
             1.0,
             "the Flare preset represents one forward flare, not a two-stroke orbit"
         );
 
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Crab, 4, 1, 0.10, 2.0),
+            target_at_stroke_progress(ScratchPreset::Crab, 4, 1, 0.08, 2.0),
             0.0
         );
-        for center in [0.18, 0.36, 0.54, 0.72] {
-            assert_eq!(
-                target_at_stroke_progress(ScratchPreset::Crab, 4, 1, center, 2.0),
-                1.0,
-                "crab pulse at {center}"
-            );
-        }
         assert_eq!(
-            target_at_stroke_progress(ScratchPreset::Crab, 4, 1, 0.80, 2.0),
+            target_at_stroke_progress(ScratchPreset::Crab, 4, 1, CRAB_BURST_START + 0.01, 2.0),
+            1.0
+        );
+        assert_eq!(
+            target_at_stroke_progress(ScratchPreset::Crab, 4, 1, 0.90, 2.0),
             0.0
         );
 
+        // 2-click Orbit divides each stroke into three equal triplet notes (notches at 1/3 and 2/3).
         for direction in [1, -1] {
             assert_eq!(
-                target_at_stroke_progress(ScratchPreset::Orbit, 2, direction, 0.26, 2.0),
+                target_at_stroke_progress(ScratchPreset::Orbit, 2, direction, 1.0 / 3.0, 2.0),
                 0.0
             );
             assert_eq!(
-                target_at_stroke_progress(ScratchPreset::Orbit, 2, direction, 0.35, 2.0),
+                target_at_stroke_progress(ScratchPreset::Orbit, 2, direction, 0.50, 2.0),
                 1.0
+            );
+            assert_eq!(
+                target_at_stroke_progress(ScratchPreset::Orbit, 2, direction, 2.0 / 3.0, 2.0),
+                0.0
             );
         }
 
@@ -2238,13 +2409,20 @@ mod tests {
         gate.stroke_travel = 0.02;
         gate.direction = 1;
         gate.update_phase();
+        // Forward progress 0.25 -> phase 0.50 (closed); reverse progress 0.0625 -> phase 0.125 (closed before 0.16).
         assert!((gate.stroke_progress() - 0.25).abs() < 1.0e-12);
         assert_eq!(gate.compute_target(1.0, 1.0), 0.0);
 
+        gate.stroke_travel = 0.04;
         gate.direction = -1;
         gate.update_phase();
-        assert!((gate.stroke_progress() - 0.0625).abs() < 1.0e-12);
+        // Reverse progress 0.125 -> phase 0.25 (inside open tap [0.16, 0.44)).
+        assert!((gate.stroke_progress() - 0.125).abs() < 1.0e-12);
         assert_eq!(gate.compute_target(-1.0, -1.0), 1.0);
+        gate.direction = 1;
+        gate.update_phase();
+        // Forward progress 0.50 -> phase 0.00 (closed before 0.16).
+        assert_eq!(gate.compute_target(1.0, 1.0), 0.0);
     }
 
     #[test]
@@ -2299,32 +2477,34 @@ mod tests {
     }
 
     #[test]
-    fn chirp_mutes_each_physical_direction_edge() {
+    fn chirp_starts_open_forward_cuts_on_apex_and_opens_on_reverse_catch() {
         let mut gate = ScratchGate::new(ScratchPreset::Chirp);
         gate.contact_active = true;
         gate.moving = true;
-        for direction in [1, -1] {
-            gate.direction = direction;
-            gate.stroke_travel = gate.learned_span() * 0.039;
-            gate.update_phase();
-            assert_eq!(
-                gate.compute_target(f64::from(direction), f64::from(direction)),
-                0.0
-            );
-            gate.stroke_travel = gate.learned_span() * 0.041;
-            gate.update_phase();
-            assert_eq!(
-                gate.compute_target(f64::from(direction), f64::from(direction)),
-                1.0
-            );
-        }
+        gate.direction = 1;
+        gate.stroke_travel = gate.learned_span() * 0.01;
+        gate.update_phase();
+        assert_eq!(gate.compute_target(1.0, 1.0), 1.0);
+
+        // Decelerating into the top apex cuts the forward tail cleanly before zero-crossing.
+        gate.stroke_peak_speed = 2.0;
+        gate.stroke_travel = gate.learned_span() * 0.55;
+        gate.update_phase();
+        assert_eq!(gate.compute_target(0.8, 0.8), 0.0);
+
+        // Reverse stays closed across the top catch edge, then snaps open.
+        gate.direction = -1;
+        gate.stroke_travel = gate.learned_span() * 0.04;
+        gate.update_phase();
+        assert_eq!(gate.compute_target(-1.0, -1.0), 0.0);
+        gate.stroke_travel = gate.learned_span() * 0.10;
+        gate.update_phase();
+        assert_eq!(gate.compute_target(-1.0, -1.0), 1.0);
     }
 
     #[test]
     fn chirp_opens_after_each_edge_and_closes_before_the_turn() {
         let mut gate = ScratchGate::new(ScratchPreset::Chirp);
-        run(&mut gate, 0.005, true, 1.0, 1.0);
-        assert_eq!(gate.target(), 0.0);
         run(&mut gate, 0.005, true, 1.0, 1.0);
         assert_eq!(gate.target(), 1.0);
 
@@ -2335,7 +2515,7 @@ mod tests {
         gate.process(1.0 / SAMPLE_RATE, true, -1.0, -1.0);
         assert_eq!(gate.direction(), -1);
         assert_eq!(gate.target(), 0.0);
-        run(&mut gate, 0.010, true, -1.0, -1.0);
+        run(&mut gate, 0.020, true, -1.0, -1.0);
         assert_eq!(gate.target(), 1.0);
     }
 
@@ -2359,7 +2539,7 @@ mod tests {
     #[test]
     fn chirp_pause_does_not_expose_the_forward_endpoint() {
         let mut gate = ScratchGate::new(ScratchPreset::Chirp);
-        run(&mut gate, 0.020, true, 1.0, 1.0);
+        run(&mut gate, 0.080, true, 1.0, 1.0);
         assert_eq!(gate.target(), 1.0);
         let phase_at_endpoint = gate.phase();
 
@@ -2409,10 +2589,12 @@ mod tests {
         assert_eq!(gate.target(), 0.0);
         settle_direction(&mut gate, 1.0);
         assert_eq!(gate.target(), 0.0);
-        let travel_to_first_pulse = gate.learned_span() * CRAB_BURST_START - gate.stroke_travel;
+        let travel_to_first_pulse =
+            gate.learned_span() * (CRAB_BURST_START + 0.01) - gate.stroke_travel;
         run(&mut gate, travel_to_first_pulse, true, 1.0, 1.0);
         assert_eq!(gate.target(), 1.0);
-        let travel_past_burst = gate.learned_span() * (CRAB_BURST_END + 0.05) - gate.stroke_travel;
+        let travel_past_burst =
+            gate.learned_span() * (CRAB_BURST_MAX_END + 0.05) - gate.stroke_travel;
         run(&mut gate, travel_past_burst, true, 1.0, 1.0);
         assert_eq!(gate.target(), 0.0);
     }
@@ -2420,25 +2602,188 @@ mod tests {
     #[test]
     fn crab_is_a_clustered_finger_burst_not_a_transform_duty_variant() {
         let clicks = 4;
-        assert!(!crab_pulse_is_open(0.0, clicks));
-        assert!(!crab_pulse_is_open(0.90, clicks));
+        let span = ScratchPreset::Crab.initial_stroke_span();
+        assert!(!crab_pulse_is_open(0.0, clicks, span, 1.0));
+        assert!(!crab_pulse_is_open(0.90, clicks, span, 1.0));
         let samples = 20_000;
         let mut previous = false;
         let mut runs = 0;
         for index in 0..=samples {
             let progress = index as f64 / samples as f64;
-            let open = crab_pulse_is_open(progress, clicks);
+            let open = crab_pulse_is_open(progress, clicks, span, 1.0);
             if open && !previous {
                 runs += 1;
             }
             previous = open;
         }
         assert_eq!(runs, usize::from(clicks));
-        assert!(crab_pulse_is_open(CRAB_BURST_START, clicks));
+        assert!(crab_pulse_is_open(CRAB_BURST_START + 0.005, clicks, span, 1.0));
         assert_eq!(
-            crab_pulse_is_open(0.10, clicks),
+            crab_pulse_is_open(0.08, clicks, span, 1.0),
             false,
-            "crab must stay closed where transform starts open"
+            "crab must stay closed before the finger roll starts"
+        );
+    }
+
+    #[test]
+    fn authentic_single_hand_techniques_match_dj_kinematics() {
+        // 1. Slow 2-click Orbit keeps crisp ~18 ms physical clicks instead of 70 ms dropouts.
+        let mut slow_orbit = ScratchGate::new(ScratchPreset::Orbit);
+        slow_orbit.set_clicks(2);
+        slow_orbit.stroke_travel = 0.50;
+        slow_orbit.learn_completed_stroke(1);
+        slow_orbit.contact_active = true;
+        slow_orbit.direction = 1;
+        slow_orbit.moving = true;
+        slow_orbit.stroke_travel = 0.0;
+        let slow_frames = (0.50 * SAMPLE_RATE) as usize;
+        let mut closed_frames = 0usize;
+        for _ in 0..slow_frames {
+            slow_orbit.process(1.0 / SAMPLE_RATE, true, 1.0, 1.0);
+            if slow_orbit.target() == 0.0 {
+                closed_frames += 1;
+            }
+        }
+        let average_notch_ms = (closed_frames as f64 / 2.0) / SAMPLE_RATE * 1000.0;
+        assert!(
+            (14.0..=24.0).contains(&average_notch_ms),
+            "expected ~18 ms Orbit clicks on slow 500 ms drag, got {average_notch_ms:.1} ms"
+        );
+
+        // 2. Slow 500 ms Crab push still fires a tight ~120 ms 4-finger machine-gun burst,
+        //    and a gentle reverse pull-back resets silently.
+        let mut slow_crab = ScratchGate::new(ScratchPreset::Crab);
+        slow_crab.stroke_travel = 0.50;
+        slow_crab.learn_completed_stroke(1);
+        slow_crab.contact_active = true;
+        slow_crab.direction = 1;
+        slow_crab.moving = true;
+        slow_crab.stroke_travel = 0.0;
+        let mut first_open_frame = None;
+        let mut last_open_frame = None;
+        let mut pulses = 0usize;
+        let mut prev_open = false;
+        for frame in 0..slow_frames {
+            slow_crab.process(1.0 / SAMPLE_RATE, true, 1.0, 1.0);
+            let open = slow_crab.target() == 1.0;
+            if open && !prev_open {
+                pulses += 1;
+                if first_open_frame.is_none() {
+                    first_open_frame = Some(frame);
+                }
+            }
+            if open {
+                last_open_frame = Some(frame);
+            }
+            prev_open = open;
+        }
+        assert_eq!(pulses, 4);
+        let burst_ms =
+            (last_open_frame.unwrap() - first_open_frame.unwrap()) as f64 / SAMPLE_RATE * 1000.0;
+        assert!(
+            (90.0..=145.0).contains(&burst_ms),
+            "expected tight ~120 ms 4-finger Crab burst on 500 ms push, got {burst_ms:.1} ms"
+        );
+        run(&mut slow_crab, 0.060, true, -0.5, -0.5);
+        assert_eq!(slow_crab.target(), 0.0, "gentle crab reset stays muted");
+
+        // 3. Stab closes cleanly when the forward hand decelerates into the top apex.
+        let mut stab = ScratchGate::new(ScratchPreset::Stab);
+        run(&mut stab, 0.080, true, 2.0, 2.0);
+        assert_eq!(stab.target(), 1.0);
+        stab.process(1.0 / SAMPLE_RATE, true, 0.6, 0.6);
+        assert_eq!(stab.target(), 0.0, "stab cuts before top deceleration droop");
+
+        // 4. Drum stays muted on gentle reverse cue-back resets.
+        let mut drum = ScratchGate::new(ScratchPreset::Drum);
+        settle_direction(&mut drum, 0.8);
+        assert_eq!(drum.target(), 1.0);
+        run(&mut drum, 0.060, true, 0.8, 0.8);
+        assert_eq!(drum.target(), 0.0);
+        run(&mut drum, 0.040, true, -0.4, -0.4);
+        assert_eq!(drum.target(), 0.0, "gentle drum reset pull-back stays muted");
+    }
+
+    #[test]
+    fn simple_back_and_forth_human_bell_curve_produces_authentic_phrasing_for_all_eight_presets() {
+        // Simulate 4 back-and-forth bell-curve strokes (250 ms each, peak ±1.6x).
+        let stroke_seconds = 0.25;
+        let frames_per_stroke = (stroke_seconds * SAMPLE_RATE) as usize;
+        let peak_rate = 1.6;
+        let simulate_fourth_cycle = |preset: ScratchPreset| -> (Vec<bool>, Vec<bool>) {
+            let mut gate = ScratchGate::new(preset);
+            let mut fwd = Vec::with_capacity(frames_per_stroke);
+            let mut rev = Vec::with_capacity(frames_per_stroke);
+            for stroke in 0..8 {
+                let sign_dir = if stroke % 2 == 0 { 1.0 } else { -1.0 };
+                for f in 0..frames_per_stroke {
+                    let u = (f as f64 + 0.5) / frames_per_stroke as f64;
+                    let rate = sign_dir * peak_rate * (std::f64::consts::PI * u).sin();
+                    gate.process(1.0 / SAMPLE_RATE, true, rate, rate);
+                    if stroke == 6 {
+                        fwd.push(gate.target() > 0.5);
+                    } else if stroke == 7 {
+                        rev.push(gate.target() > 0.5);
+                    }
+                }
+            }
+            (fwd, rev)
+        };
+        let count_runs = |trace: &[bool], value: bool| -> usize {
+            let mut runs = 0;
+            let mut prev = !value;
+            for &v in trace {
+                if v == value && prev != value {
+                    runs += 1;
+                }
+                prev = v;
+            }
+            runs
+        };
+
+        // Baby: 100% open forward and reverse.
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Baby);
+        assert!(fwd.iter().all(|&v| v) && rev.iter().all(|&v| v));
+
+        // Stab: 1 clean forward punch that closes before deceleration; reverse 100% silent.
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Stab);
+        assert_eq!(count_runs(&fwd, true), 1);
+        assert!(!fwd[frames_per_stroke - 1], "stab must close before top apex");
+        assert_eq!(count_runs(&rev, true), 0, "stab return must be silent");
+
+        // Chirp: open forward onset -> closed before top apex -> closed reverse catch -> open reverse pull.
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Chirp);
+        assert!(fwd[frames_per_stroke / 10], "chirp forward attack must be open");
+        assert!(!fwd[frames_per_stroke - 1], "chirp must close before top apex");
+        assert!(!rev[frames_per_stroke / 30], "chirp top catch must stay closed");
+        assert!(rev[frames_per_stroke / 2], "chirp reverse pull must snap open");
+
+        // Transform (default 2 clicks): 2 crisp open taps forward & 2 reverse.
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Transform);
+        assert_eq!(count_runs(&fwd, true), 2);
+        assert_eq!(count_runs(&rev, true), 2);
+
+        // Flare (default 1 click): 1 crisp notch forward, open reverse.
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Flare);
+        assert_eq!(count_runs(&fwd, false), 1);
+        assert_eq!(count_runs(&rev, false), 0);
+
+        // Crab (default 4 clicks): 4 tight pulses forward.
+        let (fwd, _rev) = simulate_fourth_cycle(ScratchPreset::Crab);
+        assert_eq!(count_runs(&fwd, true), 4);
+
+        // Orbit (default 2 clicks): 2 crisp notches forward AND 2 reverse (6-note triplet orbit).
+        let (fwd, rev) = simulate_fourth_cycle(ScratchPreset::Orbit);
+        assert_eq!(count_runs(&fwd, false), 2);
+        assert_eq!(count_runs(&rev, false), 2);
+
+        // Drum: 1 crisp transient punch on forward onset.
+        let (fwd, _rev) = simulate_fourth_cycle(ScratchPreset::Drum);
+        assert_eq!(count_runs(&fwd, true), 1);
+        let open_ms = fwd.iter().filter(|&&v| v).count() as f64 / SAMPLE_RATE * 1000.0;
+        assert!(
+            (24.0..=58.0).contains(&open_ms),
+            "drum forward punch should be 26-55 ms, got {open_ms:.1} ms"
         );
     }
 

@@ -1,11 +1,11 @@
 {
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "caseId": "PVC-005",
   "sampleRateHz": 48000.0,
-  "algorithmVersion": 10,
+  "algorithmVersion": 11,
   "snapshotVersions": {
-    "gate": 4,
-    "performance": 4
+    "gate": 5,
+    "performance": 5
   },
   "limits": {
     "minimumClicks": 1,
@@ -49,7 +49,9 @@
       "usesClicks": false,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.22,
-      "forwardOpenStartFraction": 0.04,
+      "forwardOpenStartFraction": 0.02,
+      "forwardDecelCloseRatio": 0.45,
+      "forwardLearnedUpperCutoff": 0.84,
       "forwardOpenUntilReversalIntent": true,
       "reverseTarget": 0.0
     },
@@ -60,10 +62,12 @@
       "usesClicks": false,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.22,
-      "edgeMuteFraction": 0.04,
+      "forwardStartsOpen": true,
+      "forwardDecelCloseRatio": 0.55,
+      "forwardLearnedApexCutoff": 0.72,
+      "reverseOpenFraction": 0.08,
       "closesOnReversalIntent": true,
-      "opensAfterPhysicalDirectionChange": true,
-      "restTarget": 0.0
+      "opensAfterPhysicalDirectionChange": true
     },
     {
       "id": 3,
@@ -73,7 +77,8 @@
       "usesClicks": true,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.21052631578947367,
-      "openFraction": 0.24
+      "openStartFraction": 0.16,
+      "openEndFraction": 0.44
     },
     {
       "id": 4,
@@ -82,7 +87,9 @@
       "usesClicks": true,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.15625,
-      "notchHalfWidth": 0.07,
+      "notchTargetSeconds": 0.018,
+      "notchMinSpacingShare": 0.08,
+      "notchMaxSpacingShare": 0.34,
       "notchedDirections": [1]
     },
     {
@@ -92,10 +99,11 @@
       "usesClicks": true,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.2222222222222222,
-      "burstFirstCenterFraction": 0.18,
-      "burstLastCenterFraction": 0.72,
-      "maximumPulseHalfWidthFraction": 0.035,
-      "pulseWidthBudgetFraction": 0.22
+      "burstStartFraction": 0.12,
+      "burstMaxEndFraction": 0.84,
+      "fingerPeriodSeconds": 0.03,
+      "pulseDuty": 0.46,
+      "reverseWhipRate": 1.15
     },
     {
       "id": 6,
@@ -104,7 +112,9 @@
       "usesClicks": true,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.2777777777777778,
-      "notchHalfWidth": 0.07,
+      "notchTargetSeconds": 0.018,
+      "notchMinSpacingShare": 0.08,
+      "notchMaxSpacingShare": 0.34,
       "notchedDirections": [1, -1]
     },
     {
@@ -114,11 +124,14 @@
       "usesClicks": false,
       "usesManualCrossfader": false,
       "initialStrokeSpanSourceSeconds": 0.12,
+      "minimumOpenSeconds": 0.026,
       "maximumOpenSeconds": 0.055,
       "openSpanFraction": 0.18,
       "accelerationFilterSeconds": 0.008,
       "accelerationTriggerRatePerSecond": 6.0,
+      "reverseAccelerationTriggerRatePerSecond": 10.0,
       "minimumTriggerRate": 0.14,
+      "reverseMinimumTriggerRate": 0.75,
       "refractorySeconds": 0.045
     }
   ],
