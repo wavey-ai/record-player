@@ -2796,7 +2796,6 @@ impl ScratchAcousticDsp {
             self.release_grip = self.grip;
         } else if hand_contact {
             self.release_grip = 0.0;
-            self.movement_gain_state = f64::NAN;
         }
         let motor_rate =
             finite_or_zero(motor_rate).clamp(-self.config.max_rate, self.config.max_rate);
@@ -5453,8 +5452,11 @@ impl ScratchAcousticDsp {
     }
 
     fn drag_lowpass_alpha(&self, abs_rate: f64) -> f64 {
+        // Keep slow drags warm and naturally darkened like real vinyl so
+        // RIAA speed-tilt never exposes boosted top-end hiss or imaging, while
+        // keeping full bandwidth at 1.0x and physical tracing loss > 2.5x.
         let speed = (abs_rate / DRAG_LOWPASS_RATE_KNEE).clamp(0.045, 1.0);
-        let mut cutoff = DRAG_LOWPASS_MAX_HZ * speed.powf(1.3);
+        let mut cutoff = DRAG_LOWPASS_MAX_HZ * speed.powf(1.15);
         if abs_rate > TRACING_LOSS_START_RATE {
             cutoff *= (TRACING_LOSS_START_RATE / abs_rate).clamp(0.55, 1.0);
         }
@@ -5655,6 +5657,20 @@ fn compute_movement_gain(
     if !acoustic_enabled {
         return stop_gain;
     }
+    if cartridge_velocity_gain {
+        // True magnetic cartridge velocity law below 1.0x: linear `r` cancels
+        // `RiaaSpeedTilt`'s `1/r` high-frequency boost so slowing a record
+        // down warms and fades naturally instead of boosting top-end fizz.
+        // Above 1.0x: gentle phono-preamp headroom compression keeps fast
+        // 2x-5x whips crisp around nominal level without slamming +9 dB into
+        // harsh tanh saturation or spiking louder than normal playback.
+        let r = abs_rate.max(0.0);
+        if r <= 1.0 {
+            return r;
+        }
+        let fast_lift = 1.0 + 0.42 * (r - 1.0).powf(0.72);
+        return fast_lift.clamp(1.0, 1.65);
+    }
     let normalized = abs_rate.clamp(0.0, 10.0);
     let underspeed = 0.78 + 0.22 * normalized.max(DEADZONE_RATE).powf(0.1);
     let overspeed = 1.0 + (normalized - 1.0).max(0.0) * 0.014;
@@ -5663,12 +5679,7 @@ fn compute_movement_gain(
     } else {
         overspeed
     };
-    let ceiling = if cartridge_velocity_gain {
-        MAX_CARTRIDGE_VELOCITY_GAIN * 1.08
-    } else {
-        1.08
-    };
-    (acoustic * stop_gain).clamp(0.0, ceiling)
+    (acoustic * stop_gain).clamp(0.0, 1.08)
 }
 
 /// Approximate the finite acceleration a cartridge can trace. Curvature is the
@@ -7628,6 +7639,99 @@ mod tests {
         }
         assert_eq!(compute_movement_gain(1.0, true, false), 1.0);
         assert_eq!(compute_movement_gain(1.0, true, true), 1.0);
+    }
+
+    #[test]
+    fn vocal_formant_scratches_stay_clear_and_balanced_across_slow_and_fast_speeds() {
+        let sample_rate = 48_000.0;
+        let frames = 48_000 * 4;
+        // Multi-formant vocal phrase: 160 Hz F0 + 620 Hz F1 + 1850 Hz F2 + 3800 Hz consonant
+        let vocal: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f64 / sample_rate;
+                let s = 0.28 * (std::f64::consts::TAU * 160.0 * t).sin()
+                    + 0.34 * (std::f64::consts::TAU * 620.0 * t).sin()
+                    + 0.20 * (std::f64::consts::TAU * 1850.0 * t).sin()
+                    + 0.08 * (std::f64::consts::TAU * 3800.0 * t).sin();
+                (s * 0.72) as f32
+            })
+            .collect();
+
+        let measure_rms = |rate: f64| -> (f64, f64) {
+            let mut dsp = ScratchAcousticDsp::new_internal(
+                sample_rate,
+                AcousticConfig {
+                    acoustic_enabled: true,
+                    surface_enabled: false,
+                    soft_clip: true,
+                    cartridge_velocity_gain: true,
+                    riaa_speed_tilt: true,
+                    ..AcousticConfig::default()
+                },
+            );
+            dsp.source_sample_rate = sample_rate;
+            dsp.channels = Arc::new(vec![vocal.clone()]);
+            dsp.window_start = 0;
+            dsp.window_end = frames;
+            dsp.total_frames = frames;
+            dsp.start();
+            dsp.set_position(sample_rate * 2.0, rate);
+            dsp.set_transport(true, 1.0, rate, 1.0);
+            dsp.set_motion(sample_rate * 2.0, rate, 0.0);
+            dsp.grip = 1.0;
+            seed_deck_rates(&mut dsp, rate, rate, 0.0);
+            // Settle filters, then measure steady-state RMS & peak
+            for _ in 0..16 {
+                dsp.set_motion(dsp.position, rate, 0.0);
+                dsp.render(128, 1);
+            }
+            let mut sum_sq = 0.0;
+            let mut peak = 0.0_f64;
+            let mut n = 0usize;
+            for _ in 0..32 {
+                dsp.set_motion(dsp.position, rate, 0.0);
+                dsp.render(128, 1);
+                for &sample in dsp.rendered_samples() {
+                    let v = f64::from(sample);
+                    sum_sq += v * v;
+                    peak = peak.max(v.abs());
+                    n += 1;
+                }
+            }
+            ((sum_sq / n.max(1) as f64).sqrt(), peak)
+        };
+
+        let (rms_nominal, _) = measure_rms(1.0);
+        let (rms_slow, _) = measure_rms(0.25);
+        let (rms_fast, peak_fast) = measure_rms(3.5);
+        let (rms_rev_fast, _) = measure_rms(-3.5);
+
+        let slow_db = 20.0 * (rms_slow / rms_nominal).log10();
+        let fast_db = 20.0 * (rms_fast / rms_nominal).log10();
+        let symmetry_db = 20.0 * (rms_rev_fast / rms_fast).log10();
+
+        // Slow 0.25x vocal drag naturally decays warmer & quieter like real vinyl
+        // (never boosting treble/loudness above nominal playback).
+        assert!(
+            slow_db > -12.0 && slow_db < -1.5,
+            "slow 0.25x vocal scratch out of natural turntable range: {slow_db:.2} dB"
+        );
+        // Fast 3.5x vocal whip stays controlled near nominal playback instead of
+        // jumping several dB louder and slamming into harsh saturation.
+        assert!(
+            fast_db > -5.5 && fast_db < 1.5,
+            "fast 3.5x vocal scratch out of natural dynamic range: {fast_db:.2} dB"
+        );
+        // Peak stays well below heavy tanh saturation so formants remain clean.
+        assert!(
+            peak_fast < 0.90,
+            "fast 3.5x vocal scratch slammed into heavy tanh clipping: peak={peak_fast:.3}"
+        );
+        // Forward & reverse fast vocal scratches stay closely balanced
+        assert!(
+            symmetry_db.abs() < 1.0,
+            "forward/reverse vocal symmetry drifted: {symmetry_db:.2} dB"
+        );
     }
 
     #[test]

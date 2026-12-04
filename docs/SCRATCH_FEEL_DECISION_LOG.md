@@ -923,3 +923,29 @@ Tests: all curves tint body up and top down within usable bounds; the curves
 are distinct shapes (tip mass dulls more and lifts less than coil load, curve
 drift dulls least); the setter round-trips; zero stays bit-exact across all
 curves. The pre-existing single-curve tests now run on curve 0.
+
+### Follow-up: restoring physical slow-down physics & taming fast-whip loudness (2026-12-04)
+
+An uncommitted experiment tried `r^0.62` below `1.0×`, `drag_lowpass_alpha`
+opened to `speed^0.42`, and `fast_lift` up to `2.75×` (+8.8 dB), paired with
+shortened `MOTION_HOLD_SECONDS` (`0.042`) / `MOTION_HOLD_RELEASE_SECONDS`
+(`0.032`). Measured across frequency with `RiaaSpeedTilt` on, `r^0.62 × 1/r =
+r^(-0.38)` caused slowing down to **boost** highs (+3.2 dB at 0.25×, +5.1 dB at
+0.10× at 6 kHz) while scooping 500 Hz, and `2.75×` slammed commercial masters
+into `tanh()` saturation (+3–4 dB above normal playback).
+
+Restored true physical turntable behaviour:
+- `compute_movement_gain`: exact linear `r` for `r <= 1.0` (cancelling RIAA's
+  `1/r` HF tilt so slow-downs warm and decay naturally to silence); gentle
+  soft-capped overspeed lift `1.0 + 0.42 * (r - 1.0)^0.72` clamped to `1.65`
+  for `r > 1.0` (keeping `2×–3.5×` presence within `±0.4 dB` of nominal without
+  `tanh()` clipping).
+- `drag_lowpass_alpha`: restored warm slow-drag rolloff (`speed^1.15`, clamp
+  `0.045..1.0`, tracing loss `> 2.5×`).
+- `MOTION_HOLD_SECONDS = 0.05` and `MOTION_HOLD_RELEASE_SECONDS = 0.06`
+  restored, and removed the `movement_gain_state = NaN` reset on `hand_contact`
+  in `set_transport` so grabs smooth over `MOVEMENT_GAIN_SECONDS` (3 ms)
+  instead of snapping in 1 sample.
+- Paired in `bitneedle-app` with `default_scratch_level = 0.65`,
+  `compressorEnabled = false` by default, and restored `scratch-gesture.js`
+  `steadyFilterSeconds = 0.035` / `reversalFilterSeconds = 0.008`.
