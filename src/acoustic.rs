@@ -5668,8 +5668,8 @@ fn compute_movement_gain(
         if r <= 1.0 {
             return r;
         }
-        let fast_lift = 1.0 + 0.42 * (r - 1.0).powf(0.72);
-        return fast_lift.clamp(1.0, 1.65);
+        let fast_lift = 1.0 + 0.36 * (r - 1.0).powf(0.70);
+        return fast_lift.clamp(1.0, 1.50);
     }
     let normalized = abs_rate.clamp(0.0, 10.0);
     let underspeed = 0.78 + 0.22 * normalized.max(DEADZONE_RATE).powf(0.1);

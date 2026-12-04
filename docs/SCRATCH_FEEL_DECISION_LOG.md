@@ -937,15 +937,15 @@ into `tanh()` saturation (+3–4 dB above normal playback).
 Restored true physical turntable behaviour:
 - `compute_movement_gain`: exact linear `r` for `r <= 1.0` (cancelling RIAA's
   `1/r` HF tilt so slow-downs warm and decay naturally to silence); gentle
-  soft-capped overspeed lift `1.0 + 0.42 * (r - 1.0)^0.72` clamped to `1.65`
-  for `r > 1.0` (keeping `2×–3.5×` presence within `±0.4 dB` of nominal without
-  `tanh()` clipping).
+  soft-capped overspeed lift `1.0 + 0.36 * (r - 1.0)^0.70` clamped to `1.50`
+  for `r > 1.0` (keeping `2×–3.5×` high-band presence perceptually matched to
+  nominal playback without `tanh()` clipping).
 - `drag_lowpass_alpha`: restored warm slow-drag rolloff (`speed^1.15`, clamp
   `0.045..1.0`, tracing loss `> 2.5×`).
 - `MOTION_HOLD_SECONDS = 0.05` and `MOTION_HOLD_RELEASE_SECONDS = 0.06`
   restored, and removed the `movement_gain_state = NaN` reset on `hand_contact`
   in `set_transport` so grabs smooth over `MOVEMENT_GAIN_SECONDS` (3 ms)
   instead of snapping in 1 sample.
-- Paired in `bitneedle-app` with `default_scratch_level = 0.65`,
+- Paired in `bitneedle-app` with `default_scratch_level = 0.55`,
   `compressorEnabled = false` by default, and restored `scratch-gesture.js`
   `steadyFilterSeconds = 0.035` / `reversalFilterSeconds = 0.008`.
