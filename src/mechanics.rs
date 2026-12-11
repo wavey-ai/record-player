@@ -827,46 +827,71 @@ fn solve_friction_step(
     previous_bearing_sticking: bool,
     dt: f64,
 ) -> Result<ContactSolution, DeckMechanicalError> {
-    let slip_static_limit = entry_limit(config.slipmat_static_torque_nm, previous_slipmat_mode);
+    let slip_static_limit = entry_limit(
+        config.slipmat_static_torque_nm,
+        config.slipmat_kinetic_torque_nm,
+        previous_slipmat_mode,
+    );
     let hand_active = control.hand_contact
         && control.hand_normal_force_n > 0.0
         && control.hand_contact_radius_m > 0.0;
     let hand_velocity = effective_hand_velocity(control, config, record_angle_rad);
+    let hand_kinetic_limit = config.hand_kinetic_friction_coefficient
+        * control.hand_normal_force_n
+        * control.hand_contact_radius_m;
     let hand_static_limit = entry_limit(
         config.hand_static_friction_coefficient
             * control.hand_normal_force_n
             * control.hand_contact_radius_m,
+        hand_kinetic_limit,
         previous_hand_mode,
     );
-    let hand_kinetic_limit = config.hand_kinetic_friction_coefficient
-        * control.hand_normal_force_n
-        * control.hand_contact_radius_m;
+    let bearing_static_limit = entry_limit(
+        config.bearing_static_torque_nm,
+        config.bearing_kinetic_torque_nm,
+        if previous_bearing_sticking {
+            ContactMode::Sticking
+        } else {
+            ContactMode::SlidingPositive
+        },
+    );
     if hand_active
-        && motor_torque_nm == 0.0
-        && stylus_torque_nm == 0.0
         && previous_platter_velocity_rad_s.abs() <= REST_ANGULAR_VELOCITY_RAD_S
         && previous_record_velocity_rad_s.abs() <= REST_ANGULAR_VELOCITY_RAD_S
         && hand_velocity.abs() <= REST_ANGULAR_VELOCITY_RAD_S
     {
-        // Bearing, slipmat, and hand sticking constraints are redundant here.
-        // The unique physical motion is rest, but the full multiplier system
-        // has no unique torque distribution. Select the zero-load equilibrium.
-        return Ok(ContactSolution {
-            platter_velocity_rad_s: 0.0,
-            record_velocity_rad_s: 0.0,
-            bearing_torque_nm: 0.0,
-            slipmat_torque_nm: 0.0,
-            hand_torque_nm: 0.0,
-            slipmat_mode: ContactMode::Sticking,
-            hand_mode: ContactMode::Sticking,
-            bearing_sticking: true,
-        });
+        // Simultaneous sticking across bearing, slipmat, and hand produces a
+        // rank-4 5x5 matrix. Allocate static holding torques in closed form
+        // whenever external motor and stylus loads fit inside all three limits.
+        let platter_mass = config.platter_inertia_kg_m2 / dt;
+        let record_mass = config.record_inertia_kg_m2 / dt;
+        let rhs_platter = platter_mass * previous_platter_velocity_rad_s + motor_torque_nm;
+        let rhs_record =
+            record_mass * (previous_record_velocity_rad_s - hand_velocity) + stylus_torque_nm;
+        let slip_low = (-slip_static_limit)
+            .max(rhs_platter - bearing_static_limit)
+            .max(-rhs_record - hand_static_limit);
+        let slip_high = slip_static_limit
+            .min(rhs_platter + bearing_static_limit)
+            .min(-rhs_record + hand_static_limit);
+        if slip_low <= slip_high + REST_TORQUE_NM {
+            let slipmat_torque_nm = 0.0_f64.clamp(slip_low, slip_high.max(slip_low));
+            let bearing_torque_nm = (slipmat_torque_nm - rhs_platter)
+                .clamp(-bearing_static_limit, bearing_static_limit);
+            let hand_torque_nm = (-rhs_record - slipmat_torque_nm)
+                .clamp(-hand_static_limit, hand_static_limit);
+            return Ok(ContactSolution {
+                platter_velocity_rad_s: 0.0,
+                record_velocity_rad_s: hand_velocity,
+                bearing_torque_nm,
+                slipmat_torque_nm,
+                hand_torque_nm,
+                slipmat_mode: ContactMode::Sticking,
+                hand_mode: ContactMode::Sticking,
+                bearing_sticking: true,
+            });
+        }
     }
-    let bearing_static_limit = if previous_bearing_sticking {
-        config.bearing_static_torque_nm
-    } else {
-        config.bearing_static_torque_nm * STATIC_ENTRY_RATIO
-    };
     let bearing_modes = if previous_bearing_sticking {
         [
             FrictionMode::Stick,
@@ -1214,11 +1239,11 @@ fn opposing_torque(angular_velocity: f64, magnitude: f64) -> f64 {
     }
 }
 
-fn entry_limit(static_limit: f64, mode: ContactMode) -> f64 {
+fn entry_limit(static_limit: f64, kinetic_limit: f64, mode: ContactMode) -> f64 {
     if mode == ContactMode::Sticking {
         static_limit
     } else {
-        static_limit * STATIC_ENTRY_RATIO
+        (static_limit * STATIC_ENTRY_RATIO).max(kinetic_limit)
     }
 }
 
@@ -1833,5 +1858,26 @@ mod tests {
                 field: "motorBrakeGainNmPerRadS"
             })
         ));
+    }
+
+    #[test]
+    fn three_stick_equilibrium_holds_under_nonzero_motor_and_stylus_torque() {
+        let config = PhysicalDeckConfig::high_torque_dj_seed();
+        let mut deck = DeckMechanicalState::new(config).unwrap();
+        let control = DeckMechanicalControl {
+            motor_mode: MotorMode::Servo,
+            motor_target_angular_velocity_rad_s: 0.008, // small sub-breakaway servo torque
+            hand_contact: true,
+            hand_target_angle_rad: Some(0.0),
+            hand_target_angular_velocity_rad_s: 0.0,
+            hand_normal_force_n: 45.0,
+            hand_contact_radius_m: 0.12,
+            stylus_torque_nm: -0.0003,
+        };
+        let telemetry = deck
+            .advance(1.0 / 48_000.0, control)
+            .expect("3-stick holding torque inside static envelope must not fail contact solve");
+        assert_eq!(telemetry.platter_rate, 0.0);
+        assert_eq!(telemetry.record_rate, 0.0);
     }
 }

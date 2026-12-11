@@ -160,6 +160,179 @@ fn bandlimited(channel: &[f32], position: f64, source_step: f64) -> f64 {
     }
 }
 
+fn bandlimited_pair(left: &[f32], right: &[f32], position: f64, source_step: f64) -> (f64, f64) {
+    let speed = source_step.abs().max(1.0);
+    let cutoff = (RENDERED_CUTOFF / speed).min(RENDERED_CUTOFF);
+    let radius =
+        (SINC_RADIUS_OUTPUT_FRAMES * speed).clamp(MIN_SINC_RADIUS as f64, MAX_SINC_RADIUS as f64);
+    let tap_radius = radius.ceil() as isize;
+    let center = position.floor() as isize;
+    let mut first_tap = center - tap_radius + 1;
+    let mut last_tap = center + tap_radius;
+    while first_tap <= last_tap && (position - first_tap as f64) >= radius {
+        first_tap += 1;
+    }
+    while last_tap >= first_tap && (last_tap as f64 - position) >= radius {
+        last_tap -= 1;
+    }
+    if first_tap > last_tap {
+        return (cubic(left, position), cubic(right, position));
+    }
+
+    let mut distance = position - first_tap as f64;
+    let kernel_step = std::f64::consts::TAU * cutoff;
+    let (kernel_step_sin, kernel_step_cos) = kernel_step.sin_cos();
+    let (mut kernel_sin, mut kernel_cos) = (kernel_step * distance).sin_cos();
+    let window_step = std::f64::consts::PI / radius;
+    let (window_step_sin, window_step_cos) = window_step.sin_cos();
+    let (mut window_sin, mut window_cos) = (window_step * distance).sin_cos();
+    let mut weighted_l = 0.0;
+    let mut weighted_r = 0.0;
+    let mut weight_sum = 0.0;
+    let two_cutoff = 2.0 * cutoff;
+    const INV_PI: f64 = std::f64::consts::FRAC_1_PI;
+    let shared_len = left.len().min(right.len());
+
+    if first_tap >= 0 && (last_tap as usize) < shared_len {
+        let start = first_tap as usize;
+        let end = last_tap as usize;
+        for (&raw_l, &raw_r) in left[start..=end].iter().zip(&right[start..=end]) {
+            let double_window_cos = 2.0 * window_cos * window_cos - 1.0;
+            let window = 0.42 + 0.5 * window_cos + 0.08 * double_window_cos;
+            let lowpass = if distance.abs() < 1e-9 {
+                two_cutoff
+            } else {
+                kernel_sin * INV_PI / distance
+            };
+            let weight = lowpass * window;
+            weighted_l += f64::from(raw_l) * weight;
+            weighted_r += f64::from(raw_r) * weight;
+            weight_sum += weight;
+
+            let next_kernel_sin = kernel_sin * kernel_step_cos - kernel_cos * kernel_step_sin;
+            let next_kernel_cos = kernel_cos * kernel_step_cos + kernel_sin * kernel_step_sin;
+            kernel_sin = next_kernel_sin;
+            kernel_cos = next_kernel_cos;
+            let next_window_sin = window_sin * window_step_cos - window_cos * window_step_sin;
+            let next_window_cos = window_cos * window_step_cos + window_sin * window_step_sin;
+            window_sin = next_window_sin;
+            window_cos = next_window_cos;
+            distance -= 1.0;
+        }
+    } else {
+        for tap in first_tap..=last_tap {
+            let double_window_cos = 2.0 * window_cos * window_cos - 1.0;
+            let window = 0.42 + 0.5 * window_cos + 0.08 * double_window_cos;
+            let lowpass = if distance.abs() < 1e-9 {
+                two_cutoff
+            } else {
+                kernel_sin * INV_PI / distance
+            };
+            let weight = lowpass * window;
+            weighted_l += clamped_sample(left, tap) * weight;
+            weighted_r += clamped_sample(right, tap) * weight;
+            weight_sum += weight;
+
+            let next_kernel_sin = kernel_sin * kernel_step_cos - kernel_cos * kernel_step_sin;
+            let next_kernel_cos = kernel_cos * kernel_step_cos + kernel_sin * kernel_step_sin;
+            kernel_sin = next_kernel_sin;
+            kernel_cos = next_kernel_cos;
+            let next_window_sin = window_sin * window_step_cos - window_cos * window_step_sin;
+            let next_window_cos = window_cos * window_step_cos + window_sin * window_step_sin;
+            window_sin = next_window_sin;
+            window_cos = next_window_cos;
+            distance -= 1.0;
+        }
+    }
+
+    if weight_sum.abs() > 1e-12 {
+        let inv_sum = 1.0 / weight_sum;
+        (weighted_l * inv_sum, weighted_r * inv_sum)
+    } else {
+        (cubic(left, position), cubic(right, position))
+    }
+}
+
+#[inline]
+pub(crate) fn adaptive_sample_pair(
+    left: &[f32],
+    right: &[f32],
+    position: f64,
+    source_step: f64,
+) -> Option<(f64, f64)> {
+    let shared_len = left.len().min(right.len());
+    if shared_len < 2 || !position.is_finite() || !source_step.is_finite() {
+        return None;
+    }
+    if position < 0.0 || position >= shared_len.saturating_sub(1) as f64 {
+        return None;
+    }
+    let speed = source_step.abs();
+    if speed >= BANDLIMIT_BLEND_END {
+        return Some(bandlimited_pair(left, right, position, speed));
+    }
+    let cubic_l = cubic(left, position);
+    let cubic_r = cubic(right, position);
+    if speed <= BANDLIMIT_BLEND_START {
+        return Some((cubic_l, cubic_r));
+    }
+    let (sinc_l, sinc_r) = bandlimited_pair(left, right, position, speed);
+    let blend = (speed - BANDLIMIT_BLEND_START) / (BANDLIMIT_BLEND_END - BANDLIMIT_BLEND_START);
+    Some((
+        cubic_l + (sinc_l - cubic_l) * blend,
+        cubic_r + (sinc_r - cubic_r) * blend,
+    ))
+}
+
+#[inline]
+pub(crate) fn adaptive_sample_pair_with_derivatives(
+    left: &[f32],
+    right: &[f32],
+    position: f64,
+    source_step: f64,
+) -> Option<[(f64, f64, f64); 2]> {
+    let shared_len = left.len().min(right.len());
+    if shared_len < 2 || !position.is_finite() || !source_step.is_finite() {
+        return None;
+    }
+    if position < 0.0 || position >= shared_len.saturating_sub(1) as f64 {
+        return None;
+    }
+    let index = position.floor() as isize;
+    let t = position - index as f64;
+
+    let (lp0, lp1, lp2, lp3) = four_neighbors(left, index);
+    let la = lp2 - lp0;
+    let lb = 2.0 * lp0 - 5.0 * lp1 + 4.0 * lp2 - lp3;
+    let lc = 3.0 * (lp1 - lp2) + lp3 - lp0;
+    let l_slope = 0.5 * (la + 2.0 * lb * t + 3.0 * lc * t * t);
+    let l_curv = (lp0 - 2.0 * lp1 + lp2) * (1.0 - t) + (lp1 - 2.0 * lp2 + lp3) * t;
+
+    let (rp0, rp1, rp2, rp3) = four_neighbors(right, index);
+    let ra = rp2 - rp0;
+    let rb = 2.0 * rp0 - 5.0 * rp1 + 4.0 * rp2 - rp3;
+    let rc = 3.0 * (rp1 - rp2) + rp3 - rp0;
+    let r_slope = 0.5 * (ra + 2.0 * rb * t + 3.0 * rc * t * t);
+    let r_curv = (rp0 - 2.0 * rp1 + rp2) * (1.0 - t) + (rp1 - 2.0 * rp2 + rp3) * t;
+
+    let speed = source_step.abs();
+    if speed >= BANDLIMIT_BLEND_END {
+        let (sinc_l, sinc_r) = bandlimited_pair(left, right, position, speed);
+        return Some([(sinc_l, l_slope, l_curv), (sinc_r, r_slope, r_curv)]);
+    }
+    let cubic_l = lp1 + 0.5 * t * (la + t * (lb + t * lc));
+    let cubic_r = rp1 + 0.5 * t * (ra + t * (rb + t * rc));
+    if speed <= BANDLIMIT_BLEND_START {
+        return Some([(cubic_l, l_slope, l_curv), (cubic_r, r_slope, r_curv)]);
+    }
+    let (sinc_l, sinc_r) = bandlimited_pair(left, right, position, speed);
+    let blend = (speed - BANDLIMIT_BLEND_START) / (BANDLIMIT_BLEND_END - BANDLIMIT_BLEND_START);
+    Some([
+        (cubic_l + (sinc_l - cubic_l) * blend, l_slope, l_curv),
+        (cubic_r + (sinc_r - cubic_r) * blend, r_slope, r_curv),
+    ])
+}
+
 #[inline]
 pub(crate) fn adaptive_sample(channel: &[f32], position: f64, source_step: f64) -> Option<f64> {
     if channel.len() < 2 || !position.is_finite() || !source_step.is_finite() {
@@ -440,5 +613,20 @@ mod tests {
             normalized_error < 0.006,
             "accelerating vocal path had {normalized_error} normalized RMS error",
         );
+    }
+
+    #[test]
+    fn stereo_pair_resampler_matches_single_channel_kernel() {
+        let left = sine(4_096, 0.067);
+        let right = sine(4_096, 0.141);
+        for step in [0.4, 1.0, 1.25, 2.5, 6.0, -4.0] {
+            for pos in [128.375, 1_024.625, 3_000.125] {
+                let (pl, pr) = adaptive_sample_pair(&left, &right, pos, step).unwrap();
+                let sl = adaptive_sample(&left, pos, step).unwrap();
+                let sr = adaptive_sample(&right, pos, step).unwrap();
+                assert!((pl - sl).abs() < 1e-12);
+                assert!((pr - sr).abs() < 1e-12);
+            }
+        }
     }
 }

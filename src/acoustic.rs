@@ -15,9 +15,16 @@ use crate::{
         MotorMode, NormalizedDeckControl, PhysicalDeckConfig,
     },
     mixer::{sharp_crossfader_gains, DEFAULT_SHARP_CROSSFADER_WIDTH},
-    resampler::{adaptive_sample, adaptive_sample_with_derivatives},
+    resampler::{
+        adaptive_sample, adaptive_sample_pair, adaptive_sample_pair_with_derivatives,
+        adaptive_sample_with_derivatives,
+    },
     scratch_gate::{ScratchGate, ScratchPreset},
 };
+
+const LOCKED_GROOVE_SEAM_HALF_SAMPLES: f64 = 88.0;
+const MANUAL_CROSSFADER_SMOOTH_SECONDS: f64 = 0.00045;
+const SUBSONIC_TONEARM_HIGHPASS_HZ: f64 = 12.0;
 
 const OUTPUT_GAIN: f64 = 1.0;
 const MAX_FINAL_OUTPUT_GAIN: f64 = 4.0;
@@ -945,10 +952,13 @@ struct AcousticReplaySnapshot {
     frames_since_window_request: usize,
     scratch_gate: ScratchGate,
     manual_fader_gain: f64,
+    manual_fader_state: f64,
     momentary_crossfader_gain: f64,
     momentary_crossfader_mix: f64,
     momentary_crossfader_mix_target: f64,
     audible_crossfader_gain: f64,
+    subsonic_hp_state: [f64; 2],
+    subsonic_cut_state: f64,
     output_gain_current: f64,
     output_gain_target: f64,
     output_gain_step: f64,
@@ -1120,10 +1130,13 @@ pub struct ScratchAcousticDsp {
     scratch_gate: ScratchGate,
     scratch_gate_trace: Vec<f32>,
     manual_fader_gain: f64,
+    manual_fader_state: f64,
     momentary_crossfader_gain: f64,
     momentary_crossfader_mix: f64,
     momentary_crossfader_mix_target: f64,
     audible_crossfader_gain: f64,
+    subsonic_hp_state: [f64; 2],
+    subsonic_cut_state: f64,
     output_gain_current: f64,
     output_gain_target: f64,
     output_gain_step: f64,
@@ -1208,7 +1221,7 @@ impl ScratchAcousticDsp {
             wow_phase: 0.0,
             flutter_phase: 0.0,
             platter_rotation_turns: 0.0,
-            drag_lowpass_state: Vec::new(),
+            drag_lowpass_state: Vec::with_capacity(2),
             high_frequency_acceleration_limiter: HighFrequencyAccelerationLimiter::default(),
             riaa_tilt: RiaaSpeedTilt::new(output_sample_rate),
             riaa_voicing: RiaaSpeedTilt::new(output_sample_rate),
@@ -1266,10 +1279,13 @@ impl ScratchAcousticDsp {
             scratch_gate: ScratchGate::default(),
             scratch_gate_trace: Vec::with_capacity(512),
             manual_fader_gain: 1.0,
+            manual_fader_state: f64::NAN,
             momentary_crossfader_gain: 1.0,
             momentary_crossfader_mix: 0.0,
             momentary_crossfader_mix_target: 0.0,
             audible_crossfader_gain: 1.0,
+            subsonic_hp_state: [0.0; 2],
+            subsonic_cut_state: 0.0,
             output_gain_current: 1.0,
             output_gain_target: 1.0,
             output_gain_step: 0.0,
@@ -1342,7 +1358,10 @@ impl ScratchAcousticDsp {
         }
 
         self.source_sample_rate = source_sample_rate;
-        self.locked_groove_start = -1.0;
+        let next_total_frames = (total_frames as usize).max((window_start as usize).saturating_add(length));
+        if reset_position.is_some() || self.locked_groove_start >= next_total_frames as f64 {
+            self.locked_groove_start = -1.0;
+        }
         // Committing a window is a *page*, not a record: a streamed side
         // commits one of these every few seconds, and wear that is
         // reallocated on each of them can never reach the fifty passes it is
@@ -1379,6 +1398,8 @@ impl ScratchAcousticDsp {
         self.vinyl_voicing.reset();
         self.surface_voicing.reset();
         self.voicing_mix = self.config.vinyl_voicing;
+        self.subsonic_hp_state = [0.0; 2];
+        self.subsonic_cut_state = 0.0;
     }
 
     pub fn clear_window(&mut self) {
@@ -1441,6 +1462,7 @@ impl ScratchAcousticDsp {
         self.unpowered_throw_rate = 0.0;
         self.contact_impulse = 0.0;
         self.last_effective_rate = 0.0;
+        self.manual_fader_state = f64::NAN;
     }
 
     pub fn set_effects(&mut self, acoustic_enabled: bool, surface_enabled: bool) {
@@ -1460,6 +1482,7 @@ impl ScratchAcousticDsp {
             return Err("manualFaderGain must be between 0 and 1");
         }
         self.manual_fader_gain = gain;
+        self.manual_fader_state = gain;
         Ok(())
     }
 
@@ -1583,10 +1606,13 @@ impl ScratchAcousticDsp {
             snapshot.frames_since_window_request = self.frames_since_window_request;
             snapshot.scratch_gate.clone_from(&self.scratch_gate);
             snapshot.manual_fader_gain = self.manual_fader_gain;
+            snapshot.manual_fader_state = self.manual_fader_state;
             snapshot.momentary_crossfader_gain = self.momentary_crossfader_gain;
             snapshot.momentary_crossfader_mix = self.momentary_crossfader_mix;
             snapshot.momentary_crossfader_mix_target = self.momentary_crossfader_mix_target;
             snapshot.audible_crossfader_gain = self.audible_crossfader_gain;
+            snapshot.subsonic_hp_state = self.subsonic_hp_state;
+            snapshot.subsonic_cut_state = self.subsonic_cut_state;
             snapshot.output_gain_current = self.output_gain_current;
             snapshot.output_gain_target = self.output_gain_target;
             snapshot.output_gain_step = self.output_gain_step;
@@ -1659,10 +1685,13 @@ impl ScratchAcousticDsp {
             frames_since_window_request: self.frames_since_window_request,
             scratch_gate: self.scratch_gate.clone(),
             manual_fader_gain: self.manual_fader_gain,
+            manual_fader_state: self.manual_fader_state,
             momentary_crossfader_gain: self.momentary_crossfader_gain,
             momentary_crossfader_mix: self.momentary_crossfader_mix,
             momentary_crossfader_mix_target: self.momentary_crossfader_mix_target,
             audible_crossfader_gain: self.audible_crossfader_gain,
+            subsonic_hp_state: self.subsonic_hp_state,
+            subsonic_cut_state: self.subsonic_cut_state,
             output_gain_current: self.output_gain_current,
             output_gain_target: self.output_gain_target,
             output_gain_step: self.output_gain_step,
@@ -1747,10 +1776,13 @@ impl ScratchAcousticDsp {
         swap_replay_field!(frames_since_window_request);
         swap_replay_field!(scratch_gate);
         swap_replay_field!(manual_fader_gain);
+        swap_replay_field!(manual_fader_state);
         swap_replay_field!(momentary_crossfader_gain);
         swap_replay_field!(momentary_crossfader_mix);
         swap_replay_field!(momentary_crossfader_mix_target);
         swap_replay_field!(audible_crossfader_gain);
+        swap_replay_field!(subsonic_hp_state);
+        swap_replay_field!(subsonic_cut_state);
         swap_replay_field!(output_gain_current);
         swap_replay_field!(output_gain_target);
         swap_replay_field!(output_gain_step);
@@ -2038,6 +2070,7 @@ impl ScratchAcousticDsp {
         self.requested_window_position = None;
         self.scratch_gate.reset_for_replay();
         self.scratch_gate_trace.clear();
+        self.manual_fader_state = self.manual_fader_gain;
         self.momentary_crossfader_gain = 1.0;
         self.momentary_crossfader_mix = 0.0;
         self.momentary_crossfader_mix_target = 0.0;
@@ -2858,13 +2891,13 @@ impl ScratchAcousticDsp {
         let vfx_start_position = self.position;
         self.output
             .resize(frame_count.saturating_mul(output_channel_count), 0.0);
-        self.output.fill(0.0);
         self.scratch_gate_trace.resize(frame_count, 1.0);
         self.requested_window_position = None;
         if frame_count == 0 {
             return 0;
         }
         if !self.active || self.channels.is_empty() || self.total_frames <= 1 {
+            self.output.fill(0.0);
             let gate_contact = self.active && self.hand_contact;
             let intent_rate = if gate_contact { self.target_rate } else { 0.0 };
             let rendered_rate = if gate_contact {
@@ -2910,6 +2943,10 @@ impl ScratchAcousticDsp {
         let gate_alpha = 1.0 - (-dt / 0.0015).exp();
         let movement_gain_alpha = 1.0 - (-dt / MOVEMENT_GAIN_SECONDS).exp();
         let release_grip_decay = (-dt / HAND_RELEASE_SECONDS).exp();
+        let contact_impulse_decay = CONTACT_IMPULSE_DECAY.powf(48_000.0 * dt);
+        let tap_lowpass_alpha = 1.0 - (1.0 - 0.35_f64).powf(48_000.0 * dt);
+        let subsonic_alpha =
+            1.0 - (-std::f64::consts::TAU * SUBSONIC_TONEARM_HIGHPASS_HZ * dt).exp();
         let free_spin_growth = if self.free_spin_drive_per_second > 0.0 {
             (self.free_spin_drive_per_second * dt).exp()
         } else {
@@ -2962,7 +2999,20 @@ impl ScratchAcousticDsp {
             {
                 let slope = (self.target_rate - self.previous_target_rate)
                     / self.motion_interval_frames as f64;
-                self.map_rate(self.target_rate + slope * self.frames_since_motion as f64)
+                if self.frames_since_motion <= self.motion_interval_frames {
+                    self.map_rate(self.target_rate + slope * self.frames_since_motion as f64)
+                } else {
+                    let end_of_interval =
+                        self.target_rate + slope * self.motion_interval_frames as f64;
+                    // Once one full pointer interval has elapsed with no new sample,
+                    // a decelerating hand that crossed zero has stopped on the platter:
+                    // hold standstill instead of extrapolating into reverse for 50 ms.
+                    if end_of_interval * self.previous_target_rate <= 0.0 {
+                        0.0
+                    } else {
+                        self.map_rate(end_of_interval)
+                    }
+                }
             } else {
                 self.target_rate
             };
@@ -3078,11 +3128,26 @@ impl ScratchAcousticDsp {
                 self.scratch_gate
                     .process(dt, self.hand_contact, hand_rate, effective_rate)
                     as f32;
-            let movement_gain_target = compute_movement_gain(
+            let base_movement_gain = compute_movement_gain(
                 abs_rate,
                 acoustic_enabled,
                 self.config.cartridge_velocity_gain,
             );
+            // Turning the motor off (coasting to a stop with no hand contact and no
+            // free-spin throw): drop the electrical signal steeply as the platter
+            // slows so powering off feels delicate and unobtrusive instead of
+            // hanging loud through the slow sub-bass deceleration. Spinning up
+            // (`motor_rate != 0`) and hand scratching are untouched.
+            let motor_off_spindown = self.motor_rate.abs() < DEADZONE_RATE
+                && !self.hand_contact
+                && self.unpowered_throw_rate.abs() < DEADZONE_RATE
+                && abs_rate < 1.0;
+            let movement_gain_target = if motor_off_spindown {
+                let r = abs_rate.clamp(0.0, 1.0);
+                base_movement_gain * r.powf(2.2)
+            } else {
+                base_movement_gain
+            };
             if self.movement_gain_state.is_nan() {
                 // First render after a start or reset: the deck is already
                 // wherever it is, so the gain begins there — a deck seeded
@@ -3122,8 +3187,8 @@ impl ScratchAcousticDsp {
                 self.last_noise = surface_noise;
                 let acceleration_noise = if rate_delta > 0.0 {
                     let near_realtime_distance = (abs_rate - 1.0).abs();
-                    let realtime_acceleration_dip = 1.0
-                        - 0.88 * (-(near_realtime_distance * near_realtime_distance) / 0.16).exp();
+                    let x = (near_realtime_distance * near_realtime_distance) / 0.16;
+                    let realtime_acceleration_dip = 1.0 - 0.88 * gaussian_bell(x);
                     (rate_delta * 0.00028 * realtime_acceleration_dip).clamp(0.0, 0.0007)
                 } else {
                     0.0
@@ -3203,11 +3268,27 @@ impl ScratchAcousticDsp {
                 smoothstep_unit(pinned_distance / edge_fade_frames)
             };
             let source_direction = sign_nonzero(effective_rate, held_target_rate);
-            let drag_alpha = if acoustic_enabled {
+            let drag_alpha = if acoustic_enabled
+                || (self.config.riaa_speed_tilt
+                    && self.config.cartridge_velocity_gain
+                    && abs_rate < DRAG_LOWPASS_RATE_KNEE)
+            {
                 self.drag_lowpass_alpha(abs_rate)
             } else {
                 1.0
             };
+            let subsonic_target = if acoustic_enabled {
+                smoothstep_unit(((abs_rate - 1.0).abs() - 0.015) / 0.12)
+            } else {
+                0.0
+            };
+            if (subsonic_target - self.subsonic_cut_state).abs() <= 1.0e-6 {
+                self.subsonic_cut_state = subsonic_target;
+            } else {
+                self.subsonic_cut_state +=
+                    (subsonic_target - self.subsonic_cut_state) * movement_gain_alpha;
+            }
+            let subsonic_cut = self.subsonic_cut_state;
             let needs_derivatives = source_texture_gain > 0.0
                 || (self.config.stylus_tracing_limit > 0.0 && abs_rate > 0.75);
             let mut missed_window = false;
@@ -3236,6 +3317,29 @@ impl ScratchAcousticDsp {
             }
             let voicing_mix = self.voicing_mix;
 
+            let stereo_pair_details = if !self.needle_lifted
+                && movement_gain > 0.0
+                && output_channel_count == 2
+                && self.channels.len() >= 2
+                && self.locked_groove_start < 0.0
+            {
+                let local = self.position - self.window_start as f64;
+                let step = effective_rate * rate_scale;
+                if needs_derivatives {
+                    adaptive_sample_pair_with_derivatives(
+                        &self.channels[0],
+                        &self.channels[1],
+                        local,
+                        step,
+                    )
+                } else {
+                    adaptive_sample_pair(&self.channels[0], &self.channels[1], local, step)
+                        .map(|(l, r)| [(l, 0.0, 0.0), (r, 0.0, 0.0)])
+                }
+            } else {
+                None
+            };
+
             for channel_index in 0..output_channel_count {
                 if self.needle_lifted {
                     continue;
@@ -3244,12 +3348,16 @@ impl ScratchAcousticDsp {
                 // Original: a stationary stylus (movementGain 0) never reads the window and
                 // never flags a window miss — the sample is a plain 0 through the drag filter.
                 let detail = if movement_gain > 0.0 {
-                    self.sample_channel(
-                        source_index,
-                        self.position,
-                        effective_rate * rate_scale,
-                        needs_derivatives,
-                    )
+                    if let Some(pair) = stereo_pair_details {
+                        Some(pair[channel_index])
+                    } else {
+                        self.sample_channel(
+                            source_index,
+                            self.position,
+                            effective_rate * rate_scale,
+                            needs_derivatives,
+                        )
+                    }
                 } else {
                     Some((0.0, 0.0, 0.0))
                 };
@@ -3290,8 +3398,13 @@ impl ScratchAcousticDsp {
                     && movement_gain > 0.0
                     && !self.needle_lifted
                 {
-                    let tap_position =
+                    let raw_tap =
                         self.position - self.stylus_tap_degrees / 360.0 * frames_per_turn;
+                    let tap_position = if self.locked_groove_start >= 0.0 {
+                        self.normalize_locked_groove_position(raw_tap)
+                    } else {
+                        raw_tap
+                    };
                     let tap = if tap_position >= 0.0 {
                         self.sample_channel(
                             source_index,
@@ -3305,7 +3418,7 @@ impl ScratchAcousticDsp {
                         0.0
                     };
                     let state = self.tap_lowpass_state[channel_index];
-                    let dulled = state + (tap - state) * 0.35;
+                    let dulled = state + (tap - state) * tap_lowpass_alpha;
                     self.tap_lowpass_state[channel_index] = dulled;
                     music + dulled * self.stylus_tap_level * movement_gain * OUTPUT_GAIN
                 } else {
@@ -3327,6 +3440,14 @@ impl ScratchAcousticDsp {
                     staged = self
                         .vinyl_voicing
                         .process(channel_index, staged, voicing_mix);
+                }
+                self.subsonic_hp_state[channel_index] +=
+                    (staged - self.subsonic_hp_state[channel_index]) * subsonic_alpha;
+                if subsonic_cut > 0.0 {
+                    staged -= self.subsonic_hp_state[channel_index] * subsonic_cut;
+                }
+                if !missed_window {
+                    self.last_output_samples[channel_index] = staged;
                 }
                 programme[channel_index] = staged;
             }
@@ -3364,18 +3485,17 @@ impl ScratchAcousticDsp {
                     + dust_fleck[channel_index]
                     + impulse_noise
                     + wear_crackle;
-                let surface_bed = if voicing_mix > 0.0 {
+                let surface_bed = if voicing_mix > 0.0 && (surface_enabled || surface_bed != 0.0) {
                     self.surface_voicing
                         .process(channel_index, surface_bed, voicing_mix)
                 } else {
                     surface_bed
                 };
                 let mixed = programme[channel_index] * combined_programme_gain + surface_bed;
-                // A clamp rectifies overs into broadband grit; tanh folds
-                // them the way a saturating stage does. Unity slope at
-                // silence keeps small signals identical either way.
+                // Keep signals below 0.75 bit-exact linear while gently folding
+                // peaks toward ±1.0 with C^1 slope continuity at the knee.
                 self.output[output_index] = if self.config.soft_clip {
-                    mixed.tanh()
+                    soft_knee_clip(mixed)
                 } else {
                     mixed.clamp(-1.0, 1.0)
                 } as f32;
@@ -3387,14 +3507,44 @@ impl ScratchAcousticDsp {
             // read head holds where it was left. Dropping the needle back at
             // the same radius lands at the same point in the programme, not
             // wherever playback would have run on to in the meantime.
-            let advanced = if self.needle_lifted {
+            let mut advanced = if self.needle_lifted {
                 self.position
             } else {
                 self.position + effective_rate * rate_scale
             };
             self.position = if self.locked_groove_start >= 0.0 {
-                self.normalize_locked_groove_position(advanced)
+                let wrapped = self.normalize_locked_groove_position(advanced);
+                if surface_enabled
+                    && !self.needle_lifted
+                    && (wrapped - advanced).abs() > frames_per_turn * 0.5
+                {
+                    // Physical locked-groove jump: once per revolution the stylus
+                    // kicks across the circular wall back into the ring's start.
+                    let jump_tick = (0.055 * abs_rate.clamp(0.25, 1.6)).clamp(0.014, 0.085);
+                    self.contact_impulse = self.contact_impulse.max(jump_tick);
+                }
+                wrapped
             } else {
+                if !self.needle_lifted
+                    && !self.hand_contact
+                    && self.release_grip == 0.0
+                    && (corrected_rate - 1.0).abs() <= 1.0e-9
+                    && (rate_scale - 1.0).abs() <= 1.0e-12
+                    && self.eccentricity_mm == 0.0
+                {
+                    // Glide settled 1.0x fractional phase back onto an integer
+                    // sample boundary (<=0.17 cents over <=104 ms) so post-scratch
+                    // playback recovers full Nyquist bandwidth without cubic rolloff.
+                    let nearest = advanced.round();
+                    let frac_err = nearest - advanced;
+                    if frac_err.abs() > 0.0 {
+                        if frac_err.abs() <= 1.0e-4 {
+                            advanced = nearest;
+                        } else {
+                            advanced += frac_err.signum() * 1.0e-4;
+                        }
+                    }
+                }
                 self.clamp_source_position(advanced)
             };
             if self.grip < GRIP_OWNERSHIP {
@@ -3413,7 +3563,7 @@ impl ScratchAcousticDsp {
                 }
             }
             self.last_effective_rate = effective_rate;
-            self.contact_impulse *= CONTACT_IMPULSE_DECAY;
+            self.contact_impulse *= contact_impulse_decay;
             self.window_miss_frames = if missed_window {
                 self.window_miss_frames.saturating_add(1)
             } else {
@@ -3428,6 +3578,9 @@ impl ScratchAcousticDsp {
             if ended_this_render {
                 break;
             }
+        }
+        if rendered_frames < frame_count {
+            self.output[rendered_frames * output_channel_count..].fill(0.0);
         }
         self.mix_foley(rendered_frames, output_channel_count);
         self.apply_crossfader_trace(rendered_frames, output_channel_count);
@@ -4120,6 +4273,16 @@ impl ScratchAcousticDsp {
         self.set_vinyl_vfx(scene, amount).map_err(JsValue::from_str)
     }
 
+    #[wasm_bindgen(js_name = preallocatePolarVfx)]
+    pub fn wasm_preallocate_polar_vfx(&mut self) {
+        self.install_vinyl_vfx_polar(Box::new(VinylVfxPolarMemory::new()));
+    }
+
+    #[wasm_bindgen(js_name = reserveGrooveWear)]
+    pub fn wasm_reserve_groove_wear(&mut self, total_frames: u32) {
+        self.reserve_groove_wear_for_frames(total_frames as usize);
+    }
+
     #[wasm_bindgen(js_name = setLockedGroove)]
     pub fn wasm_set_locked_groove(&mut self, start_frame: f64) -> Result<(), JsValue> {
         self.set_locked_groove(start_frame).map_err(JsValue::from_str)
@@ -4731,8 +4894,12 @@ impl ScratchAcousticDsp {
     }
 
     fn apply_crossfader_trace(&mut self, frame_count: usize, output_channel_count: usize) {
+        if self.manual_fader_state.is_nan() {
+            self.manual_fader_state = self.manual_fader_gain;
+        }
         if self.scratch_gate.preset() == ScratchPreset::Baby
             && self.manual_fader_gain == 1.0
+            && self.manual_fader_state == 1.0
             && self.momentary_crossfader_mix == 0.0
             && self.momentary_crossfader_mix_target == 0.0
         {
@@ -4745,12 +4912,24 @@ impl ScratchAcousticDsp {
         } else {
             1.0
         };
+        let manual_alpha = if dt.is_finite() && dt > 0.0 {
+            1.0 - (-dt / MANUAL_CROSSFADER_SMOOTH_SECONDS).exp()
+        } else {
+            1.0
+        };
         for frame in 0..frame_count {
+            if (self.manual_fader_gain - self.manual_fader_state).abs() <= 1.0e-6 {
+                self.manual_fader_state = self.manual_fader_gain;
+            } else {
+                self.manual_fader_state = (self.manual_fader_state
+                    + (self.manual_fader_gain - self.manual_fader_state) * manual_alpha)
+                    .clamp(0.0, 1.0);
+            }
             self.momentary_crossfader_mix = (self.momentary_crossfader_mix
                 + (self.momentary_crossfader_mix_target - self.momentary_crossfader_mix) * alpha)
                 .clamp(0.0, 1.0);
             let technique_gain = if self.scratch_gate.preset() == ScratchPreset::Baby {
-                self.manual_fader_gain
+                self.manual_fader_state
             } else {
                 f64::from(self.scratch_gate_trace[frame])
             };
@@ -4801,6 +4980,12 @@ impl ScratchAcousticDsp {
         }
         let dt = 1.0 / self.output_sample_rate;
         let asset_step = self.surface_asset_rate / self.output_sample_rate;
+        let platter_speed = if self.active {
+            self.rate.abs().max(self.last_effective_rate.abs())
+        } else {
+            1.0
+        };
+        let bed_speed_gain = platter_speed.clamp(0.0, 1.25);
         for frame in 0..frame_count {
             let mut per_channel = [0.0_f64; 2];
             let synthetic_surface = self.surface_asset.is_empty();
@@ -4808,12 +4993,15 @@ impl ScratchAcousticDsp {
             let mut fallback_burst = [0.0_f64; 2];
             if synthetic_surface && self.surface_bed.is_some() {
                 for sample in fallback_bed.iter_mut().take(output_channel_count.min(2)) {
-                    *sample = self.next_noise();
+                    let n = self.next_noise();
+                    let crackle = if n.abs() > 0.965 { n * 0.42 } else { 0.0 };
+                    *sample = n * 0.14 + crackle;
                 }
             }
             if synthetic_surface && self.needle_burst.is_some() {
                 for sample in fallback_burst.iter_mut().take(output_channel_count.min(2)) {
-                    *sample = self.next_noise();
+                    let n = self.next_noise();
+                    *sample = n * 0.28;
                 }
             }
             if let Some(mut bed) = self.surface_bed.take() {
@@ -4825,11 +5013,12 @@ impl ScratchAcousticDsp {
                 {
                     // Bed ended; leave `self.surface_bed` as None.
                 } else {
-                    let envelope = if hold_deadwax_end {
+                    let base_envelope = if hold_deadwax_end {
                         bed.gain * 0.72
                     } else {
                         Self::surface_bed_envelope(elapsed_seconds, bed.duration_seconds, bed.gain)
                     };
+                    let envelope = base_envelope * bed_speed_gain;
                     for channel_index in 0..output_channel_count.min(2) {
                         let raw = if synthetic_surface {
                             fallback_bed[channel_index]
@@ -4839,7 +5028,7 @@ impl ScratchAcousticDsp {
                         per_channel[channel_index] +=
                             bed.filters[channel_index].process(raw) * envelope;
                     }
-                    bed.position += asset_step;
+                    bed.position += asset_step * platter_speed;
                     bed.elapsed_frames += 1.0;
                     self.surface_bed = Some(bed);
                 }
@@ -5034,18 +5223,9 @@ impl ScratchAcousticDsp {
         a + (b - a) * smooth
     }
 
+    #[cfg(test)]
     fn compute_position_surface_noise(&self, position: f64, abs_rate: f64) -> f64 {
-        if abs_rate <= DEADZONE_RATE {
-            return 0.0;
-        }
-        let speed_weight = (abs_rate / 2.4).clamp(0.14, 1.0);
-        // The pressing seed folds into every position hash, so each copy
-        // carries its own crackle — always the same crackle for that copy.
-        let groove_grain =
-            self.position_noise(position, 3.7, 0x0051_f15e ^ self.pressing_seed as i32);
-        let groove_bed =
-            self.position_noise(position, 37.0, 0x002d_4a11 ^ self.pressing_seed as i32);
-        (groove_grain * 0.72 + groove_bed * 0.22) * speed_weight
+        self.compute_position_surface_noise_stereo(position, abs_rate, 1)[0]
     }
 
     /// 45°/45° stereo groove-wall micro-grain: combines shared lateral groove
@@ -5056,14 +5236,18 @@ impl ScratchAcousticDsp {
         abs_rate: f64,
         channel_count: usize,
     ) -> [f64; 2] {
-        let mono = self.compute_position_surface_noise(position, abs_rate);
-        if channel_count < 2 || mono == 0.0 {
-            return [mono, mono];
+        if abs_rate <= DEADZONE_RATE {
+            return [0.0, 0.0];
         }
         let speed_weight = (abs_rate / 2.4).clamp(0.14, 1.0);
         let seed = self.pressing_seed as i32;
-        let right_grain = self.position_noise(position, 3.7, 0x0051_f15e ^ 0x5a3c_19e7 ^ seed);
         let groove_bed = self.position_noise(position, 37.0, 0x002d_4a11 ^ seed);
+        let left_grain = self.position_noise(position, 3.7, 0x0051_f15e ^ seed);
+        let mono = (left_grain * 0.72 + groove_bed * 0.22) * speed_weight;
+        if channel_count < 2 || mono == 0.0 {
+            return [mono, mono];
+        }
+        let right_grain = self.position_noise(position, 3.7, 0x0051_f15e ^ 0x5a3c_19e7 ^ seed);
         let right_only = (right_grain * 0.72 + groove_bed * 0.22) * speed_weight;
         // 55% shared lateral rumble + 45% independent wall texture keeps mono
         // energy consistent while opening the groove floor in stereo.
@@ -5072,7 +5256,7 @@ impl ScratchAcousticDsp {
         [left, right]
     }
 
-    /// Deterministic dust pops localized to a 45°/45° stereo groove wall.
+    /// Deterministic bipolar dust ticks localized to a 45°/45° stereo groove wall.
     fn compute_dust_fleck_stereo(
         &self,
         position: f64,
@@ -5091,20 +5275,22 @@ impl ScratchAcousticDsp {
         }
         let center =
             (cell as f64 + 0.5 + Self::hash_noise(cell, 0x004f_1bbc ^ seed) * 0.28) * cell_frames;
-        let width = cell_frames * 0.028;
-        let distance = (position - center).abs() / width.max(1.0);
+        // ~0.45 ms bipolar stylus impulse instead of a 6.7 ms unipolar low-frequency bump.
+        let width = (self.source_sample_rate * 0.00045).max(2.0);
+        let signed_distance = (position - center) / width;
+        let distance = signed_distance.abs();
         if distance >= 1.0 {
             return [0.0, 0.0];
         }
-        let envelope = (1.0 - distance).powi(2);
+        let bipolar_wave = (1.0 - distance).powi(2) * (1.0 - 2.4 * distance);
         let speed_weight = (abs_rate / 1.4).clamp(0.12, 1.0);
-        let base =
-            Self::hash_noise(cell, 0x0073_c4d9 ^ seed) * envelope * speed_weight * DUST_FLECK_GAIN;
+        let base = Self::hash_noise(cell, 0x0073_c4d9 ^ seed)
+            * bipolar_wave
+            * speed_weight
+            * (DUST_FLECK_GAIN * 1.8);
         if channel_count < 2 {
             return [base, base];
         }
-        // Individual dust specs sit primarily on one 45° groove wall or bridge
-        // both, giving natural stereo localization while preserving mono sum.
         let wall_pan = Self::hash_noise(cell, 0x0039_8a5d ^ seed) * 0.82;
         [base * (1.0 - wall_pan), base * (1.0 + wall_pan)]
     }
@@ -5137,7 +5323,8 @@ impl ScratchAcousticDsp {
         // fast path instead of five separate seam-checked evaluations.
         let turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
         let phase = (position - self.locked_groove_start).rem_euclid(turn);
-        let seam_margin = SEAM_REPAIR_SAMPLES as f64 * 0.5 + 2.0;
+        let seam_half = LOCKED_GROOVE_SEAM_HALF_SAMPLES.min((turn * 0.2).floor().max(12.0));
+        let seam_margin = seam_half + 2.0;
         if phase >= seam_margin && phase <= turn - seam_margin {
             return adaptive_sample_with_derivatives(channel, local, source_step);
         }
@@ -5157,9 +5344,10 @@ impl ScratchAcousticDsp {
         Some((sample, slope, curvature))
     }
 
-    /// Reads a locked revolution through the same 24-sample cubic Hermite
-    /// bridge as fixed-context EnCodec chunks. Its anchor and duration stay
-    /// exact because only samples around the circular join are replaced.
+    /// Reads a locked revolution through a C^1-continuous cubic Hermite seam
+    /// bridge (~3.7 ms across [-88, +88] samples at 48 kHz) so phase-mismatched
+    /// circular joins never emit a 200 Hz-2 kHz step thud, while keeping anchor
+    /// and duration exact.
     fn repaired_source_sample(
         &self,
         channel_index: usize,
@@ -5168,8 +5356,10 @@ impl ScratchAcousticDsp {
     ) -> Option<f64> {
         let raw = |source_position: f64| {
             let channel = self.channels.get(channel_index)?;
-            let local = (source_position - self.window_start as f64)
-                .clamp(0.0, channel.len().saturating_sub(2) as f64);
+            let local = source_position - self.window_start as f64;
+            if local < 0.0 || local >= channel.len().saturating_sub(1) as f64 {
+                return None;
+            }
             adaptive_sample(channel, local, source_step)
         };
         if self.locked_groove_start < 0.0 {
@@ -5178,7 +5368,7 @@ impl ScratchAcousticDsp {
 
         let turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
         let phase = (position - self.locked_groove_start).rem_euclid(turn);
-        let each_side = SEAM_REPAIR_SAMPLES as f64 / 2.0;
+        let each_side = LOCKED_GROOVE_SEAM_HALF_SAMPLES.min((turn * 0.2).floor().max(12.0));
         let offset = if phase >= turn - each_side {
             phase - turn
         } else if phase < each_side {
@@ -5188,12 +5378,14 @@ impl ScratchAcousticDsp {
         };
 
         let tail = self.locked_groove_start + turn;
-        let y0 = raw(tail - each_side - 1.0)?;
-        let m0 = raw(tail - each_side)? - y0;
+        let y0 = raw(tail - each_side)?;
+        let m0 = raw((tail - each_side + 1.0).min(tail - 1.0)).unwrap_or(y0) - y0;
         let y1 = raw(self.locked_groove_start + each_side)?;
-        let m1 = y1 - raw(self.locked_groove_start + each_side - 1.0)?;
-        let span = SEAM_REPAIR_SAMPLES as f64;
-        let t = (offset + each_side + 1.0) / (span + 1.0);
+        let m1 = y1
+            - raw((self.locked_groove_start + each_side - 1.0).max(self.locked_groove_start))
+                .unwrap_or(y1);
+        let span = 2.0 * each_side;
+        let t = ((offset + each_side) / span).clamp(0.0, 1.0);
         let t2 = t * t;
         let t3 = t2 * t;
         let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
@@ -5263,6 +5455,7 @@ impl ScratchAcousticDsp {
     ) -> f64 {
         let before = self.deck_state.telemetry();
         if !self.hand_contact
+            && self.release_grip == 0.0
             && self.motor_rate.abs() >= DEADZONE_RATE
             && before.platter_rate == self.motor_rate
             && before.record_rate == self.motor_rate
@@ -5396,6 +5589,7 @@ impl ScratchAcousticDsp {
         };
         let servo_capture_error = 1.0e-5;
         if !self.hand_contact
+            && self.release_grip == 0.0
             && self.motor_rate.abs() >= DEADZONE_RATE
             && (telemetry.platter_rate - self.motor_rate).abs() < servo_capture_error
             && (telemetry.record_rate - self.motor_rate).abs() < servo_capture_error
@@ -5453,14 +5647,30 @@ impl ScratchAcousticDsp {
 
     fn drag_lowpass_alpha(&self, abs_rate: f64) -> f64 {
         // Keep slow drags warm and naturally darkened like real vinyl so
-        // RIAA speed-tilt never exposes boosted top-end hiss or imaging, while
-        // keeping full bandwidth at 1.0x and physical tracing loss > 2.5x.
-        let speed = (abs_rate / DRAG_LOWPASS_RATE_KNEE).clamp(0.045, 1.0);
-        let mut cutoff = DRAG_LOWPASS_MAX_HZ * speed.powf(1.15);
-        if abs_rate > TRACING_LOSS_START_RATE {
-            cutoff *= (TRACING_LOSS_START_RATE / abs_rate).clamp(0.55, 1.0);
+        // RIAA speed-tilt never exposes boosted top-end hiss or cubic imaging,
+        // while opening to full transparent bandwidth (alpha = 1.0) across
+        // [0.999, 2.5x] and applying physical tracing loss above 2.5x.
+        if (0.999..=TRACING_LOSS_START_RATE).contains(&abs_rate) {
+            return 1.0;
         }
-        1.0 - (-std::f64::consts::TAU * cutoff / self.output_sample_rate).exp()
+        if abs_rate > TRACING_LOSS_START_RATE {
+            let cutoff =
+                DRAG_LOWPASS_MAX_HZ * (TRACING_LOSS_START_RATE / abs_rate).clamp(0.55, 1.0);
+            let traced = 1.0 - (-std::f64::consts::TAU * cutoff / self.output_sample_rate).exp();
+            let blend = smoothstep_unit((abs_rate - TRACING_LOSS_START_RATE) / 0.30);
+            return 1.0 + (traced - 1.0) * blend;
+        }
+        let speed = (abs_rate / DRAG_LOWPASS_RATE_KNEE).clamp(0.045, 1.0);
+        let cutoff = DRAG_LOWPASS_MAX_HZ * speed.powf(1.15);
+        let base = 1.0 - (-std::f64::consts::TAU * cutoff / self.output_sample_rate).exp();
+        if abs_rate > DRAG_LOWPASS_RATE_KNEE {
+            let open = smoothstep_unit(
+                (abs_rate - DRAG_LOWPASS_RATE_KNEE) / (0.999 - DRAG_LOWPASS_RATE_KNEE),
+            );
+            base + (1.0 - base) * open
+        } else {
+            base
+        }
     }
 
     fn maybe_request_window(&mut self, frame_count: usize) {
@@ -5668,8 +5878,10 @@ fn compute_movement_gain(
         if r <= 1.0 {
             return r;
         }
-        let fast_lift = 1.0 + 0.36 * (r - 1.0).powf(0.70);
-        return fast_lift.clamp(1.0, 1.50);
+        // C^1-matched rational phono headroom curve: matches g(1) = 1 and
+        // g'(1) = 1 smoothly across 1.0x and asymptotes to 1.50x without powf.
+        let over = r - 1.0;
+        return 1.0 + (0.5 * over) / (0.5 + over);
     }
     let normalized = abs_rate.clamp(0.0, 10.0);
     let underspeed = 0.78 + 0.22 * normalized.max(DEADZONE_RATE).powf(0.1);
@@ -5698,8 +5910,15 @@ fn stylus_tracing_alpha(base_alpha: f64, curvature: f64, abs_rate: f64, strength
             / (STYLUS_TRACING_CURVATURE_FULL_SCALE - STYLUS_TRACING_CURVATURE_THRESHOLD),
     );
     let velocity_presence = smoothstep_unit((abs_rate - 0.75) / (4.0 - 0.75));
-    let cutoff_scale = (1.0 - strength * overload * velocity_presence).clamp(0.16, 1.0);
-    1.0 - (1.0 - base_alpha).powf(cutoff_scale)
+    let engage = strength * overload * velocity_presence;
+    if engage <= 0.0 {
+        return base_alpha;
+    }
+    let cutoff_scale = (1.0 - engage).clamp(0.16, 1.0);
+    // Keep 19 kHz nominal pole headroom when `base_alpha == 1.0` so inner-groove
+    // tracing loss engages cleanly across [1.0x, 2.5x] while staying exact 1.0 at rest/low curvature.
+    let pole = (1.0 - base_alpha).max(0.08315);
+    (1.0 - pole.powf(cutoff_scale)).min(base_alpha)
 }
 
 fn smoothstep_unit(value: f64) -> f64 {
@@ -5707,12 +5926,28 @@ fn smoothstep_unit(value: f64) -> f64 {
     value * value * (3.0 - 2.0 * value)
 }
 
+#[inline]
+fn gaussian_bell(x: f64) -> f64 {
+    1.0 / (1.0 + x + 0.5 * x * x)
+}
+
+#[inline]
+fn soft_knee_clip(value: f64) -> f64 {
+    const KNEE: f64 = 0.75;
+    let magnitude = value.abs();
+    if magnitude <= KNEE {
+        return value;
+    }
+    let over = (magnitude - KNEE) / (1.0 - KNEE);
+    value.signum() * (KNEE + (1.0 - KNEE) * over.tanh())
+}
+
 fn compute_contact_noise_gain(abs_rate: f64) -> f64 {
     if abs_rate <= DEADZONE_RATE {
         return 0.0;
     }
     let distance = (abs_rate - 1.0).abs();
-    let realtime_dip = 1.0 - 0.94 * (-(distance * distance) / 0.18).exp();
+    let realtime_dip = 1.0 - 0.94 * gaussian_bell((distance * distance) / 0.18);
     let slow_rub = ((0.26 - abs_rate) / 0.26).clamp(0.0, 1.0) * 0.36;
     let fast_friction = ((abs_rate - 2.2) / 5.5).clamp(0.0, 1.0) * 0.72;
     CONTACT_NOISE_GAIN * realtime_dip * (0.24 + slow_rub + fast_friction).clamp(0.08, 1.08)
@@ -5723,7 +5958,7 @@ fn compute_source_texture_gain(abs_rate: f64, rate_delta: f64) -> f64 {
         return 0.0;
     }
     let distance = (abs_rate - 1.0).abs();
-    let realtime_dip = 1.0 - 0.72 * (-(distance * distance) / 0.14).exp();
+    let realtime_dip = 1.0 - 0.72 * gaussian_bell((distance * distance) / 0.14);
     let slow_rub = ((0.42 - abs_rate) / 0.42).clamp(0.0, 1.0);
     let speed_lift = (abs_rate / 2.2).clamp(0.0, 1.0);
     let acceleration_lift = (rate_delta / 1.6).clamp(0.0, 1.0);
@@ -7630,6 +7865,48 @@ mod tests {
     }
 
     #[test]
+    fn motor_off_spindown_attenuates_signal_much_faster_than_spinup() {
+        let sample_rate = 48_000.0;
+        let frames = 48_000 * 2;
+        let tone: Vec<f32> = (0..frames)
+            .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / sample_rate).sin() as f32 * 0.5)
+            .collect();
+
+        let render_at_half_speed = |motor_rate: f64| -> f64 {
+            let mut dsp = ScratchAcousticDsp::new_internal(
+                sample_rate,
+                AcousticConfig {
+                    acoustic_enabled: true,
+                    surface_enabled: false,
+                    cartridge_velocity_gain: true,
+                    ..AcousticConfig::default()
+                },
+            );
+            dsp.source_sample_rate = sample_rate;
+            dsp.channels = Arc::new(vec![tone.clone()]);
+            dsp.window_start = 0;
+            dsp.window_end = frames;
+            dsp.total_frames = frames;
+            dsp.start();
+            dsp.set_position(sample_rate * 0.5, 0.5);
+            dsp.set_transport(false, motor_rate, 0.0, 0.0);
+            seed_deck_rates(&mut dsp, 0.5, 0.5, 0.0);
+            dsp.render(256, 1);
+            let out = dsp.rendered_samples();
+            let energy: f64 = out.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (energy / out.len() as f64).sqrt()
+        };
+
+        let spinup_rms = render_at_half_speed(1.0);
+        let spindown_rms = render_at_half_speed(0.0);
+        assert!(spinup_rms > 0.05, "spin-up should remain audible: {spinup_rms}");
+        assert!(
+            spindown_rms < spinup_rms * 0.35,
+            "motor-off spin-down ({spindown_rms}) should fall off much faster than spin-up ({spinup_rms})"
+        );
+    }
+
+    #[test]
     fn movement_gain_stays_bounded() {
         for rate in [0.01, 0.1, 1.0, 3.0, 10.0] {
             let gain = compute_movement_gain(rate, true, false);
@@ -8725,6 +9002,106 @@ mod tests {
         dsp.render(1024, 1);
         assert!(dsp.scratch_gate() > 0.99);
         assert!(output_rms(&dsp) > 0.25);
+    }
+
+    #[test]
+    fn decelerating_hand_stop_never_extrapolates_into_phantom_reverse_motion() {
+        let mut dsp = simulation_dsp();
+        settle_motor(&mut dsp);
+        let pos = dsp.position();
+        dsp.set_transport(true, 1.0, 0.5, 1.0);
+        dsp.set_motion(pos, 0.5, 0.0);
+        dsp.render(400, 1);
+        let pos2 = pos + 0.5 * 400.0;
+        // Finger decelerates toward standstill and stops sending pointermove events.
+        dsp.set_motion(pos2, 0.06, 0.0);
+        let mut min_rate = f64::INFINITY;
+        for _ in 0..30 {
+            dsp.render(128, 1);
+            min_rate = min_rate.min(dsp.effective_rate());
+        }
+        // Previously extrapolated to -2.58x across 2,400 frames; causal clamp
+        // arrests overshoot right after the 400-frame interval and settles to rest.
+        assert!(
+            min_rate > -0.42 && dsp.effective_rate().abs() < 0.05,
+            "decelerating hand invented reverse motion: min_rate={min_rate}, final={}",
+            dsp.effective_rate()
+        );
+    }
+
+    #[test]
+    fn scratch_release_near_nominal_speed_decays_release_grip_and_preserves_brake_time() {
+        let mut dsp = simulation_dsp();
+        settle_motor(&mut dsp);
+        // Grab briefly near 1.0x and release so servo capture runs immediately.
+        let pos = dsp.position();
+        dsp.set_transport(true, 1.0, 1.0, 1.0);
+        dsp.set_motion(pos, 1.0, 0.0);
+        dsp.render(512, 1);
+        dsp.set_transport(false, 1.0, 0.0, 0.0);
+        for _ in 0..20 {
+            dsp.render(128, 1);
+        }
+        assert_eq!(dsp.release_grip, 0.0, "release_grip remained frozen above zero");
+
+        // Subsequent motor stop must run the natural ~450 ms brake, not a 5 ms palm slam.
+        dsp.set_transport(false, 0.0, 0.0, 0.0);
+        for _ in 0..60 {
+            dsp.render(128, 1); // ~160 ms into brake
+        }
+        assert!(
+            dsp.effective_rate() > 0.35,
+            "frozen release_grip slammed platter dead during brake: rate={}",
+            dsp.effective_rate()
+        );
+    }
+
+    #[test]
+    fn streamed_window_commit_preserves_active_locked_groove_and_fires_jump_tick() {
+        let mut dsp = simulation_dsp();
+        dsp.set_native_rpm(45.0).unwrap();
+        let total = 48_000 * 10;
+        dsp.prepare_window(1, total as u32).unwrap();
+        dsp.commit_window(48_000.0, 0, total as u32, Some(48_000.0))
+            .unwrap();
+        dsp.start();
+        dsp.set_transport(false, 1.0, 0.0, 0.0);
+        seed_deck_rates(&mut dsp, 1.0, 1.0, 0.0);
+        dsp.set_locked_groove(48_000.0).unwrap();
+
+        // Streamed page update (`reset_position = None`) must keep the active groove lock.
+        dsp.commit_window(48_000.0, 0, total as u32, None).unwrap();
+        assert_eq!(dsp.locked_groove_start, 48_000.0);
+
+        // Crossing the circular wrap with `surface_enabled == true` fires the stylus jump tick.
+        let turn = 48_000.0 * 60.0 / 45.0; // 64,000 frames
+        dsp.position = 48_000.0 + turn - 8.0;
+        dsp.contact_impulse = 0.0;
+        dsp.render(32, 1);
+        assert!(
+            dsp.contact_impulse > 0.01,
+            "locked-groove revolution wrap did not trigger stylus jump tick"
+        );
+    }
+
+    #[test]
+    fn settled_nominal_playback_glides_fractional_phase_back_to_integer_alignment() {
+        let mut dsp = ScratchAcousticDsp::new_internal(48_000.0, AcousticConfig::default());
+        dsp.replace_window_owned_native(vec![vec![0.0_f32; 32_768]], 48_000.0, Some(100.5))
+            .unwrap();
+        dsp.active = true;
+        dsp.hand_contact = false;
+        dsp.motor_rate = 1.0;
+        seed_deck_rates(&mut dsp, 1.0, 1.0, 0.0);
+        for _ in 0..48 {
+            dsp.render(128, 1);
+        }
+        assert_eq!(
+            dsp.position().fract(),
+            0.0,
+            "fractional phase failed to re-align onto integer sample grid: {}",
+            dsp.position()
+        );
     }
 }
 

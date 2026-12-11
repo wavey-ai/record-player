@@ -1231,6 +1231,10 @@ impl ScratchGate {
         if dt <= 0.0 {
             return;
         }
+        if (self.target - self.gate).abs() <= 1.0e-12 {
+            self.gate = self.target.clamp(0.0, 1.0);
+            return;
+        }
         let speed = rendered_rate.abs();
         let confidence = smoothstep(MOTION_ONSET_RATE, 2.0, speed);
         let time_constant = if self.target >= self.gate {
@@ -1272,6 +1276,13 @@ fn invalid_snapshot<T>(field: &'static str) -> Result<T, ScratchPerformanceError
 }
 
 fn advance_gain_envelope(gain: &mut f64, target: f64, dt: f64, speed: f64) {
+    if dt <= 0.0 {
+        return;
+    }
+    if (target - *gain).abs() <= 1.0e-12 {
+        *gain = target.clamp(0.0, 1.0);
+        return;
+    }
     let confidence = smoothstep(MOTION_ONSET_RATE, 2.0, speed);
     let time_constant = if target >= *gain {
         lerp(

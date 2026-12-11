@@ -102,6 +102,9 @@ scripts/check-record-player-capi.sh
   evidence.
 - [`docs/PHYSICS_INVESTIGATION_LOG.md`](./docs/PHYSICS_INVESTIGATION_LOG.md)
   tracks model evidence, uncertainty, and rejected assumptions.
+- [`docs/RECORD_ENGINE_REVIEW.md`](./docs/RECORD_ENGINE_REVIEW.md)
+  audits accuracy, real-time performance, and sound aesthetics across the engine
+  and browser deck hosts.
 
 The SL-1200MK7 deck mechanics profile is a seed profile. Unit tests establish
 deterministic software behavior; hardware measurements and independent
