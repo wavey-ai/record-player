@@ -22,7 +22,7 @@ use crate::{
     scratch_gate::{ScratchGate, ScratchPreset},
 };
 
-const LOCKED_GROOVE_SEAM_HALF_SAMPLES: f64 = 88.0;
+const LOCKED_GROOVE_SEAM_HALF_SAMPLES: f64 = 20.0;
 const MANUAL_CROSSFADER_SMOOTH_SECONDS: f64 = 0.00045;
 const SUBSONIC_TONEARM_HIGHPASS_HZ: f64 = 12.0;
 
@@ -3340,6 +3340,21 @@ impl ScratchAcousticDsp {
                 None
             };
 
+            let (locked_groove_active, locked_seam_pinch) =
+                if self.locked_groove_start >= 0.0 && !self.needle_lifted && frames_per_turn > 1.0 {
+                    let phase = (self.position - self.locked_groove_start).rem_euclid(frames_per_turn);
+                    let seam_dist = phase.min(frames_per_turn - phase);
+                    let pinch_half = 144.0_f64.min(frames_per_turn * 0.15).max(16.0);
+                    let pinch = if seam_dist < pinch_half {
+                        0.5 + 0.5 * (std::f64::consts::PI * seam_dist / pinch_half).cos()
+                    } else {
+                        0.0
+                    };
+                    (true, pinch)
+                } else {
+                    (false, 0.0)
+                };
+
             for channel_index in 0..output_channel_count {
                 if self.needle_lifted {
                     continue;
@@ -3368,6 +3383,11 @@ impl ScratchAcousticDsp {
                     }
                     Some((sampled, slope, curvature)) => {
                         let drag_state = self.drag_lowpass_state[channel_index];
+                        let locked_damping = if locked_groove_active {
+                            1.0 - 0.12 - 0.16 * locked_seam_pinch
+                        } else {
+                            1.0
+                        };
                         let tracing_alpha = stylus_tracing_alpha(
                             drag_alpha,
                             curvature * inner_groove_tracing_factor,
@@ -3375,7 +3395,8 @@ impl ScratchAcousticDsp {
                             self.config.stylus_tracing_limit,
                         )
                         // A worn groove reads dull before it reads noisy.
-                            * (1.0 - 0.45 * worn);
+                            * (1.0 - 0.45 * worn)
+                            * locked_damping;
                         let filtered = drag_state + (sampled - drag_state) * tracing_alpha;
                         self.drag_lowpass_state[channel_index] = filtered;
                         let music = filtered * movement_gain * OUTPUT_GAIN;
@@ -3440,6 +3461,16 @@ impl ScratchAcousticDsp {
                     staged = self
                         .vinyl_voicing
                         .process(channel_index, staged, voicing_mix);
+                }
+                if locked_groove_active {
+                    // Subtle asymmetric groove-wall pinch + warm moving-magnet saturation
+                    // characteristic of a physical closed locked groove (no harsh click).
+                    let drive = 1.14 + 0.12 * locked_seam_pinch;
+                    let even = (0.042 + 0.022 * locked_seam_pinch)
+                        * staged
+                        * staged
+                        * (1.0 - 0.35 * staged.abs()).max(0.0);
+                    staged = ((staged + even) * drive).tanh() / drive.tanh();
                 }
                 self.subsonic_hp_state[channel_index] +=
                     (staged - self.subsonic_hp_state[channel_index]) * subsonic_alpha;
@@ -3513,17 +3544,7 @@ impl ScratchAcousticDsp {
                 self.position + effective_rate * rate_scale
             };
             self.position = if self.locked_groove_start >= 0.0 {
-                let wrapped = self.normalize_locked_groove_position(advanced);
-                if surface_enabled
-                    && !self.needle_lifted
-                    && (wrapped - advanced).abs() > frames_per_turn * 0.5
-                {
-                    // Physical locked-groove jump: once per revolution the stylus
-                    // kicks across the circular wall back into the ring's start.
-                    let jump_tick = (0.055 * abs_rate.clamp(0.25, 1.6)).clamp(0.014, 0.085);
-                    self.contact_impulse = self.contact_impulse.max(jump_tick);
-                }
-                wrapped
+                self.normalize_locked_groove_position(advanced)
             } else {
                 if !self.needle_lifted
                     && !self.hand_contact
@@ -5344,10 +5365,9 @@ impl ScratchAcousticDsp {
         Some((sample, slope, curvature))
     }
 
-    /// Reads a locked revolution through a C^1-continuous cubic Hermite seam
-    /// bridge (~3.7 ms across [-88, +88] samples at 48 kHz) so phase-mismatched
-    /// circular joins never emit a 200 Hz-2 kHz step thud, while keeping anchor
-    /// and duration exact.
+    /// Reads a locked revolution through a monotone-clamped C^1 cubic Hermite
+    /// seam bridge (~0.83 ms across [-20, +20] samples at 48 kHz) so circular
+    /// joins never click and high-frequency slopes never overshoot.
     fn repaired_source_sample(
         &self,
         channel_index: usize,
@@ -5369,12 +5389,13 @@ impl ScratchAcousticDsp {
         let turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
         let phase = (position - self.locked_groove_start).rem_euclid(turn);
         let each_side = LOCKED_GROOVE_SEAM_HALF_SAMPLES.min((turn * 0.2).floor().max(12.0));
+        let wrapped_pos = self.locked_groove_start + phase;
         let offset = if phase >= turn - each_side {
             phase - turn
         } else if phase < each_side {
             phase
         } else {
-            return raw(position);
+            return raw(wrapped_pos);
         };
 
         let tail = self.locked_groove_start + turn;
@@ -5385,6 +5406,11 @@ impl ScratchAcousticDsp {
             - raw((self.locked_groove_start + each_side - 1.0).max(self.locked_groove_start))
                 .unwrap_or(y1);
         let span = 2.0 * each_side;
+        // Clamp tangents (Fritsch-Carlson bound) so high-frequency derivatives
+        // never launch a multi-dB polynomial overshoot spike across the seam.
+        let max_tangent = (1.5 * (y1 - y0).abs()).max(0.04);
+        let d0 = (span * m0).clamp(-max_tangent, max_tangent);
+        let d1 = (span * m1).clamp(-max_tangent, max_tangent);
         let t = ((offset + each_side) / span).clamp(0.0, 1.0);
         let t2 = t * t;
         let t3 = t2 * t;
@@ -5392,7 +5418,7 @@ impl ScratchAcousticDsp {
         let h10 = t3 - 2.0 * t2 + t;
         let h01 = -2.0 * t3 + 3.0 * t2;
         let h11 = t3 - t2;
-        Some(h00 * y0 + h10 * span * m0 + h01 * y1 + h11 * span * m1)
+        Some(h00 * y0 + h10 * d0 + h01 * y1 + h11 * d1)
     }
 
     fn begin_output_seam_repair(&mut self) {
@@ -9057,11 +9083,18 @@ mod tests {
     }
 
     #[test]
-    fn streamed_window_commit_preserves_active_locked_groove_and_fires_jump_tick() {
+    fn streamed_window_commit_preserves_active_locked_groove_without_glitch_spike() {
         let mut dsp = simulation_dsp();
         dsp.set_native_rpm(45.0).unwrap();
         let total = 48_000 * 10;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                (0.55 * (std::f64::consts::TAU * 3_400.0 * t).sin()) as f32
+            })
+            .collect();
         dsp.prepare_window(1, total as u32).unwrap();
+        Arc::make_mut(&mut dsp.channels)[0].copy_from_slice(&signal);
         dsp.commit_window(48_000.0, 0, total as u32, Some(48_000.0))
             .unwrap();
         dsp.start();
@@ -9070,17 +9103,37 @@ mod tests {
         dsp.set_locked_groove(48_000.0).unwrap();
 
         // Streamed page update (`reset_position = None`) must keep the active groove lock.
+        dsp.prepare_window(1, total as u32).unwrap();
+        Arc::make_mut(&mut dsp.channels)[0].copy_from_slice(&signal);
         dsp.commit_window(48_000.0, 0, total as u32, None).unwrap();
         assert_eq!(dsp.locked_groove_start, 48_000.0);
 
-        // Crossing the circular wrap with `surface_enabled == true` fires the stylus jump tick.
+        // Measure steady interior peak away from the seam first, then verify
+        // crossing the circular wrap adds zero contact_impulse or overshoot spike.
         let turn = 48_000.0 * 60.0 / 45.0; // 64,000 frames
-        dsp.position = 48_000.0 + turn - 8.0;
+        dsp.position = 48_000.0 + 1_024.0;
+        dsp.render(256, 1);
+        let interior_peak = dsp
+            .rendered_samples()
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
+
+        dsp.position = 48_000.0 + turn - 128.0;
         dsp.contact_impulse = 0.0;
-        dsp.render(32, 1);
+        dsp.render(256, 1);
+        assert_eq!(
+            dsp.contact_impulse, 0.0,
+            "locked-groove revolution wrap must not trigger harsh contact_impulse glitch"
+        );
+        let seam_peak = dsp
+            .rendered_samples()
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
         assert!(
-            dsp.contact_impulse > 0.01,
-            "locked-groove revolution wrap did not trigger stylus jump tick"
+            seam_peak <= interior_peak * 1.05 && seam_peak > 0.35,
+            "locked-groove seam spiked above interior level: seam={seam_peak}, interior={interior_peak}"
         );
     }
 
