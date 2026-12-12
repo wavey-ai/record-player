@@ -14,17 +14,40 @@
 use std::f64::consts::TAU;
 
 pub const VINYL_VFX_NONE: u32 = 0;
+/// Retired from the picker on 2026-12-12, with every scene below that says
+/// so. THREE NEEDLES is the one scene the picker keeps. Each retired code
+/// stays reserved and each branch stays in `process_frame`: a take cut with
+/// one of these scenes, and a share code carrying it, still render as they
+/// were made.
+///
+/// ADJACENT GHOST folds into the stylus tap — a second stylus up to a turn
+/// behind the first — which takes its name.
 pub const VINYL_VFX_ADJACENT_GHOST: u32 = 1;
+/// Kept, and locked as it stands on 2026-12-12: see the
+/// `three_needles_is_locked_*` tests. A change to what it sounds like
+/// belongs in a new scene code beside this one.
 pub const VINYL_VFX_THREE_NEEDLES: u32 = 2;
+/// Retired from the picker on 2026-12-12. The angle gate already cuts
+/// sectors out of the turn.
 pub const VINYL_VFX_CUT_CONSTELLATION: u32 = 3;
+/// Retired from the picker on 2026-12-12. The stylus tracing limit already
+/// tightens toward the label.
 pub const VINYL_VFX_INNER_FIRE: u32 = 4;
+/// Retired from the picker on 2026-12-12. It is THREE NEEDLES with its heads
+/// sent to opposite walls, at two spacings that follow nothing.
 pub const VINYL_VFX_SPLIT_WALLS: u32 = 5;
+/// Retired from the picker on 2026-12-12. It wears as it plays, and nothing
+/// the picker keeps builds while the record turns.
 pub const VINYL_VFX_WORN_HALO: u32 = 6;
+/// Retired from the picker on 2026-12-12, with the scenes cut to leave fewer.
 pub const VINYL_VFX_PINCH: u32 = 7;
 /// Retired from the picker on 2026-09-09. The code stays reserved and the
 /// branch stays in `process_frame`: a take cut with this scene, and a share
 /// code carrying it, still render as they were made. See `docs/DECK_VFX.md`.
 pub const VINYL_VFX_NULL_POINTS: u32 = 8;
+/// Retired from the picker on 2026-12-12. It builds turn on turn, and on a
+/// locked groove — where one turn is the next — what it adds is level into
+/// the limiter.
 pub const VINYL_VFX_OVERCUT: u32 = 9;
 pub const VINYL_VFX_MAX_SCENE: u32 = VINYL_VFX_OVERCUT;
 
@@ -1138,6 +1161,156 @@ mod tests {
         // locked groove would be the needle itself.
         for spacing in THREE_NEEDLE_SPACINGS {
             assert!(spacing * 2.0 < 1.0);
+        }
+    }
+
+    /// One frame of a programme made with integer arithmetic alone, so every
+    /// target builds the same samples: three triangle partials and a little
+    /// side, peaking near 0.45. Both heads summed in at their level stay
+    /// under the limiter's knee, so nothing the locks below hear has been
+    /// through `tanh`, and the bits are the same wherever they are built.
+    fn lock_frame(index: usize) -> [f32; 2] {
+        let triangle = |period: usize| {
+            let phase = (index % period) as f64 / period as f64;
+            if phase < 0.5 {
+                4.0 * phase - 1.0
+            } else {
+                3.0 - 4.0 * phase
+            }
+        };
+        let mono = triangle(437) * 0.24 + triangle(291) * 0.12 + triangle(109) * 0.06;
+        let side = triangle(23) * 0.03;
+        [(mono + side) as f32, (mono - side) as f32]
+    }
+
+    /// FNV-1a over the bits of every sample: one flipped bit anywhere in a
+    /// pass is a different fingerprint.
+    fn fingerprint(samples: &[f32]) -> u64 {
+        samples
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, sample| {
+                sample
+                    .to_bits()
+                    .to_le_bytes()
+                    .iter()
+                    .fold(hash, |hash, byte| {
+                        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                    })
+            })
+    }
+
+    fn under_the_knee(samples: &[f32]) -> bool {
+        samples.iter().all(|sample| sample.abs() < 0.75)
+    }
+
+    /// THREE NEEDLES is locked. It was judged right as it stands on
+    /// 2026-12-12 and is not to change: no rebuild, no second control, no
+    /// tempo. These fingerprints are what the scene put out, bit for bit, at
+    /// that decision — every rung of SPREAD and one place between two rungs,
+    /// three turns of a locked groove each, the first turn included, so the
+    /// way the heads come in is held as well as the way they sit.
+    ///
+    /// A change that moves one of them has changed what the scene sounds
+    /// like. It belongs in a new scene code beside this one, where a take cut
+    /// with THREE NEEDLES still renders as it was made.
+    #[test]
+    fn three_needles_is_locked_on_a_locked_groove() {
+        let amounts = (0..THREE_NEEDLE_SPACINGS.len())
+            .map(three_needle_anchor)
+            .chain([three_needle_amount(0.267)]);
+        let locked: [u64; 7] = [
+            0xbcbf_7c42_057b_f34b,
+            0x86c0_b2e5_b8e0_3f9a,
+            0x05f6_4db2_52f3_c403,
+            0x89f2_1460_26e1_c844,
+            0x858b_4a53_3819_3aef,
+            0x0505_12b2_4ea2_1e9a,
+            0x84ea_ebb2_06c3_0301,
+        ];
+        for (amount, locked) in amounts.zip(locked) {
+            let mut processor = VinylVfxProcessor::new();
+            processor.set_scene(VINYL_VFX_THREE_NEEDLES, amount);
+            let mut heard = Vec::with_capacity(REVOLUTION * 2 * 3);
+            for turn in 0..3 {
+                let mut wet: Vec<f32> = (0..REVOLUTION).flat_map(lock_frame).collect();
+                processor.process_interleaved(&mut wet, 2, locked_groove(turn));
+                heard.extend_from_slice(&wet);
+            }
+            assert!(
+                under_the_knee(&heard),
+                "the lock at SPREAD {amount} reached the limiter"
+            );
+            assert_eq!(
+                fingerprint(&heard),
+                locked,
+                "THREE NEEDLES moved at SPREAD {amount}: {:#018x}",
+                fingerprint(&heard)
+            );
+        }
+    }
+
+    /// The same lock where the deck actually drives the scene: 128 frames at
+    /// a time, each block starting on the turn the last one ended on, over a
+    /// record that is playing rather than looping. Two turns forward, a
+    /// quarter turn dragged back at half speed, then half a turn forward —
+    /// so the pass under a hand is held too, heads dropping out and all.
+    #[test]
+    fn three_needles_is_locked_on_a_playing_record_and_under_the_hand() {
+        const BLOCK: usize = 128;
+        // Half-frames, so the half-speed drag stays in whole numbers.
+        let passes: [(usize, i64); 3] = [
+            (REVOLUTION * 2, 2),
+            (REVOLUTION / 2, -1),
+            (REVOLUTION / 2, 2),
+        ];
+        let turns_at = |half_frames: i64| half_frames as f64 / (2.0 * REVOLUTION as f64);
+        let amounts = [
+            three_needle_anchor(1),
+            three_needle_anchor(4),
+            three_needle_amount(0.267),
+        ];
+        let locked: [u64; 3] = [
+            0xc0a2_b675_5212_e19f,
+            0xb3f8_520a_fb00_514a,
+            0xaa0d_6782_df38_68ce,
+        ];
+        for (amount, locked) in amounts.into_iter().zip(locked) {
+            let mut processor = VinylVfxProcessor::new();
+            processor.set_scene(VINYL_VFX_THREE_NEEDLES, amount);
+            let mut heard = Vec::new();
+            let mut half_frames = 0_i64;
+            for (frames, step) in passes {
+                let mut done = 0;
+                while done < frames {
+                    let count = BLOCK.min(frames - done);
+                    let start = half_frames;
+                    let mut wet: Vec<f32> = (0..count as i64)
+                        .flat_map(|frame| lock_frame(((start + frame * step) / 2) as usize))
+                        .collect();
+                    half_frames += count as i64 * step;
+                    let context = VinylVfxContext {
+                        start_turns: turns_at(start),
+                        end_turns: turns_at(half_frames),
+                        start_position: start as f64 / 2.0,
+                        end_position: half_frames as f64 / 2.0,
+                        total_frames: REVOLUTION * 40,
+                        ..VinylVfxContext::default()
+                    };
+                    processor.process_interleaved(&mut wet, 2, context);
+                    heard.extend_from_slice(&wet);
+                    done += count;
+                }
+            }
+            assert!(
+                under_the_knee(&heard),
+                "the lock at SPREAD {amount} reached the limiter"
+            );
+            assert_eq!(
+                fingerprint(&heard),
+                locked,
+                "THREE NEEDLES moved at SPREAD {amount}: {:#018x}",
+                fingerprint(&heard)
+            );
         }
     }
 
