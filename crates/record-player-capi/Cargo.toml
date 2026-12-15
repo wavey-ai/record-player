@@ -1,6 +1,6 @@
 [package]
 name = "record-player-capi"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Native C ABI for the record-player scratch gesture mapper"
 license = "Apache-2.0"
@@ -10,4 +10,4 @@ repository = "https://github.com/wavey-ai/record-player"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-record-player = { path = "../..", version = "0.2.0" }
+record-player = { path = "../..", version = "0.2.1" }
