@@ -23,6 +23,15 @@ use crate::{
 };
 
 const LOCKED_GROOVE_SEAM_HALF_SAMPLES: f64 = 20.0;
+/// Deliberate presence/loudness boost while locked inside one revolution.
+/// Previously an unintended side effect of normalizing `tanh(drive * x)` by
+/// `tanh(drive)` (+2.92 dB continuous, +3.41 dB pulsing at the seam). Kept
+/// intentionally at +2.5 dB and ramped smoothly over `LOCKED_GROOVE_SMOOTH_SECONDS`
+/// so locked grooves hit with deliberate presence without seam volume pumping
+/// or an engage/release click.
+const LOCKED_GROOVE_BOOST_GAIN: f64 = 1.333_521_432_163_324; // +2.5 dB
+const LOCKED_GROOVE_SMOOTH_SECONDS: f64 = 0.015;
+const LOCKED_GROOVE_SATURATION_DRIVE: f64 = 1.14;
 const MANUAL_CROSSFADER_SMOOTH_SECONDS: f64 = 0.00045;
 const SUBSONIC_TONEARM_HIGHPASS_HZ: f64 = 12.0;
 
@@ -980,6 +989,7 @@ struct AcousticReplaySnapshot {
     angle_gate_depth: f64,
     angle_gate_gain: f64,
     locked_groove_start: f64,
+    locked_groove_mix: f64,
     groove_wear_rate: f64,
     groove_wear: Vec<f32>,
     pressing_seed: u32,
@@ -1098,6 +1108,8 @@ pub struct ScratchAcousticDsp {
     /// each revolution inside [start, start + frames-per-turn) until the
     /// host seeks out or clears it.
     locked_groove_start: f64,
+    /// Smoothly ramped 0..=1 mix for deliberate locked-groove boost and warmth.
+    locked_groove_mix: f64,
     /// Wear accumulation-and-audibility scale. Zero is a mint pressing.
     groove_wear_rate: f64,
     /// Position-indexed wear, one bucket per WEAR_BUCKET_FRAMES of source.
@@ -1256,6 +1268,7 @@ impl ScratchAcousticDsp {
             angle_gate_depth: 0.0,
             angle_gate_gain: 1.0,
             locked_groove_start: -1.0,
+            locked_groove_mix: 0.0,
             groove_wear_rate: 0.0,
             groove_wear: Vec::new(),
             pressing_seed: 0,
@@ -1398,6 +1411,7 @@ impl ScratchAcousticDsp {
         self.vinyl_voicing.reset();
         self.surface_voicing.reset();
         self.voicing_mix = self.config.vinyl_voicing;
+        self.locked_groove_mix = if self.locked_groove_start >= 0.0 { 1.0 } else { 0.0 };
         self.subsonic_hp_state = [0.0; 2];
         self.subsonic_cut_state = 0.0;
     }
@@ -1629,6 +1643,7 @@ impl ScratchAcousticDsp {
             snapshot.angle_gate_depth = self.angle_gate_depth;
             snapshot.angle_gate_gain = self.angle_gate_gain;
             snapshot.locked_groove_start = self.locked_groove_start;
+            snapshot.locked_groove_mix = self.locked_groove_mix;
             snapshot.groove_wear_rate = self.groove_wear_rate;
             snapshot.groove_wear.clone_from(&self.groove_wear);
             snapshot.pressing_seed = self.pressing_seed;
@@ -1708,6 +1723,7 @@ impl ScratchAcousticDsp {
             angle_gate_depth: self.angle_gate_depth,
             angle_gate_gain: self.angle_gate_gain,
             locked_groove_start: self.locked_groove_start,
+            locked_groove_mix: self.locked_groove_mix,
             groove_wear_rate: self.groove_wear_rate,
             groove_wear: self.groove_wear.clone(),
             pressing_seed: self.pressing_seed,
@@ -1799,6 +1815,7 @@ impl ScratchAcousticDsp {
         swap_replay_field!(angle_gate_depth);
         swap_replay_field!(angle_gate_gain);
         swap_replay_field!(locked_groove_start);
+        swap_replay_field!(locked_groove_mix);
         swap_replay_field!(groove_wear_rate);
         swap_replay_field!(groove_wear);
         swap_replay_field!(pressing_seed);
@@ -1860,6 +1877,7 @@ impl ScratchAcousticDsp {
         self.groove_wear = other.groove_wear.clone();
         self.vinyl_vfx.restore_halo_wear(&other.vinyl_vfx.halo_wear_map());
         self.locked_groove_start = -1.0;
+        self.locked_groove_mix = 0.0;
         self.reset_position(0.0);
     }
 
@@ -2959,6 +2977,10 @@ impl ScratchAcousticDsp {
         let edge_fade_frames = (self.source_sample_rate * EDGE_FADE_SECONDS).max(1.0);
         let programme_end = self.total_frames.max(self.window_end).saturating_sub(2) as f64;
         let frames_per_turn = self.source_sample_rate * 60.0 / self.native_rpm.max(1.0);
+        let locked_mix_alpha =
+            1.0 - (-1.0 / (LOCKED_GROOVE_SMOOTH_SECONDS * self.output_sample_rate)).exp();
+        let locked_seam_margin =
+            LOCKED_GROOVE_SEAM_HALF_SAMPLES.min((frames_per_turn * 0.2).floor().max(12.0)) + 2.0;
         let has_surface_bed = self.surface_bed.is_some();
         let surface_enabled = self.config.surface_enabled;
         let acoustic_enabled = self.config.acoustic_enabled;
@@ -3317,13 +3339,44 @@ impl ScratchAcousticDsp {
             }
             let voicing_mix = self.voicing_mix;
 
-            let stereo_pair_details = if !self.needle_lifted
+            let locked_target =
+                if self.locked_groove_start >= 0.0 && !self.needle_lifted && frames_per_turn > 1.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+            if self.locked_groove_mix != locked_target {
+                self.locked_groove_mix += (locked_target - self.locked_groove_mix) * locked_mix_alpha;
+                if (self.locked_groove_mix - locked_target).abs() < 1.0e-5 {
+                    self.locked_groove_mix = locked_target;
+                }
+            }
+            let locked_groove_mix = self.locked_groove_mix;
+
+            // Use the single-pass stereo-pair resampler for both free playback and
+            // the 99.9%+ non-seam interior of a locked revolution.
+            let pair_local = if !self.needle_lifted
                 && movement_gain > 0.0
                 && output_channel_count == 2
                 && self.channels.len() >= 2
-                && self.locked_groove_start < 0.0
             {
-                let local = self.position - self.window_start as f64;
+                if self.locked_groove_start < 0.0 {
+                    Some(self.position - self.window_start as f64)
+                } else if frames_per_turn > 1.0 {
+                    let phase = (self.position - self.locked_groove_start).rem_euclid(frames_per_turn);
+                    if phase >= locked_seam_margin && phase <= frames_per_turn - locked_seam_margin {
+                        Some(self.locked_groove_start + phase - self.window_start as f64)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let stereo_pair_details = if let Some(local) = pair_local {
                 let step = effective_rate * rate_scale;
                 if needs_derivatives {
                     adaptive_sample_pair_with_derivatives(
@@ -3339,21 +3392,6 @@ impl ScratchAcousticDsp {
             } else {
                 None
             };
-
-            let (locked_groove_active, locked_seam_pinch) =
-                if self.locked_groove_start >= 0.0 && !self.needle_lifted && frames_per_turn > 1.0 {
-                    let phase = (self.position - self.locked_groove_start).rem_euclid(frames_per_turn);
-                    let seam_dist = phase.min(frames_per_turn - phase);
-                    let pinch_half = 144.0_f64.min(frames_per_turn * 0.15).max(16.0);
-                    let pinch = if seam_dist < pinch_half {
-                        0.5 + 0.5 * (std::f64::consts::PI * seam_dist / pinch_half).cos()
-                    } else {
-                        0.0
-                    };
-                    (true, pinch)
-                } else {
-                    (false, 0.0)
-                };
 
             for channel_index in 0..output_channel_count {
                 if self.needle_lifted {
@@ -3383,11 +3421,8 @@ impl ScratchAcousticDsp {
                     }
                     Some((sampled, slope, curvature)) => {
                         let drag_state = self.drag_lowpass_state[channel_index];
-                        let locked_damping = if locked_groove_active {
-                            1.0 - 0.12 - 0.16 * locked_seam_pinch
-                        } else {
-                            1.0
-                        };
+                        // Gentle, constant wall warmth when locked (no per-turn seam treble dip).
+                        let locked_damping = 1.0 - 0.05 * locked_groove_mix;
                         let tracing_alpha = stylus_tracing_alpha(
                             drag_alpha,
                             curvature * inner_groove_tracing_factor,
@@ -3462,15 +3497,18 @@ impl ScratchAcousticDsp {
                         .vinyl_voicing
                         .process(channel_index, staged, voicing_mix);
                 }
-                if locked_groove_active {
-                    // Subtle asymmetric groove-wall pinch + warm moving-magnet saturation
-                    // characteristic of a physical closed locked groove (no harsh click).
-                    let drive = 1.14 + 0.12 * locked_seam_pinch;
-                    let even = (0.042 + 0.022 * locked_seam_pinch)
+                if locked_groove_mix > 0.0 {
+                    // Deliberate locked-groove presence lift (+2.5 dB, smoothed over
+                    // 15 ms) paired with unity-small-signal warm analog saturation so
+                    // locking adds punch without any click or per-turn seam volume pulse.
+                    let drive = LOCKED_GROOVE_SATURATION_DRIVE;
+                    let even = 0.036
                         * staged
                         * staged
                         * (1.0 - 0.35 * staged.abs()).max(0.0);
-                    staged = ((staged + even) * drive).tanh() / drive.tanh();
+                    let warm = ((staged + even) * drive).tanh() / drive;
+                    let boosted = warm * LOCKED_GROOVE_BOOST_GAIN;
+                    staged += (boosted - staged) * locked_groove_mix;
                 }
                 self.subsonic_hp_state[channel_index] +=
                     (staged - self.subsonic_hp_state[channel_index]) * subsonic_alpha;
@@ -6255,6 +6293,69 @@ mod tests {
         assert_eq!(
             dsp.repaired_source_sample(0, start + 100.0, 1.0),
             Some(1.0)
+        );
+    }
+
+    #[test]
+    fn locked_groove_applies_deliberate_smooth_boost_without_seam_pumping() {
+        let mut free_dsp = simulation_dsp();
+        let mut locked_dsp = simulation_dsp();
+        let total = 48_000 * 4;
+        // 48 kHz @ 90 RPM -> 32,000 frames/turn. 240 Hz completes 160 exact cycles
+        // per turn so the circular seam is phase-continuous and tests gain flatness.
+        let signal: Vec<f32> = (0..total)
+            .map(|i| (0.22 * (std::f64::consts::TAU * 240.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        for dsp in [&mut free_dsp, &mut locked_dsp] {
+            dsp.set_native_rpm(90.0).unwrap();
+            dsp.prepare_window(2, total as u32).unwrap();
+            let chans = Arc::make_mut(&mut dsp.channels);
+            chans[0].copy_from_slice(&signal);
+            chans[1].copy_from_slice(&signal);
+            dsp.commit_window(48_000.0, 0, total as u32, Some(48_000.0)).unwrap();
+            dsp.start();
+            dsp.set_transport(false, 1.0, 0.0, 0.0);
+            dsp.set_effects(true, false);
+        }
+        // Let the motor spin up fully to steady 1.0x (~1.0 s) before locking
+        free_dsp.render(48_000, 2);
+        locked_dsp.render(48_000, 2);
+        let lock_start = locked_dsp.position;
+        locked_dsp.set_locked_groove(lock_start).unwrap();
+        // Engage smoothly over 15 ms (720 samples): first frame must not step sharply
+        free_dsp.render(1, 2);
+        locked_dsp.render(1, 2);
+        let first_free = free_dsp.output[0];
+        let first_locked = locked_dsp.output[0];
+        assert!(
+            (first_locked - first_free).abs() < 0.05,
+            "lock engage jumped in 1 sample: free={first_free}, locked={first_locked}"
+        );
+        // Settle past ramp (~100 ms) then measure one full revolution (32,000 frames)
+        free_dsp.render(4_800, 2);
+        locked_dsp.render(4_800, 2);
+        let n_free = free_dsp.render(32_000, 2) as usize;
+        let n_locked = locked_dsp.render(32_000, 2) as usize;
+        let free_rev = free_dsp.output[..n_free * 2].to_vec();
+        let locked_rev = locked_dsp.output[..n_locked * 2].to_vec();
+        let rms = |buf: &[f32]| -> f64 {
+            let sum: f64 = buf.iter().step_by(2).map(|&s| f64::from(s) * f64::from(s)).sum();
+            (sum / (buf.len() / 2) as f64).sqrt()
+        };
+        let gain_db = 20.0 * (rms(&locked_rev) / rms(&free_rev)).log10();
+        assert!(
+            gain_db > 2.0 && gain_db < 2.8,
+            "expected deliberate ~+2.5 dB locked-groove boost, got {gain_db:.2} dB"
+        );
+        // Check RMS across 16 slices of the locked revolution: zero seam pumping!
+        let slice_len = 2_000 * 2;
+        let slice_rms: Vec<f64> = locked_rev.chunks_exact(slice_len).map(rms).collect();
+        let min_rms = slice_rms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_rms = slice_rms.iter().copied().fold(0.0_f64, f64::max);
+        let ripple_db = 20.0 * (max_rms / min_rms).log10();
+        assert!(
+            ripple_db < 0.15,
+            "locked groove amplitude pulsed across turn by {ripple_db:.3} dB"
         );
     }
 
